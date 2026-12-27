@@ -86,7 +86,9 @@ $env:PATH='C:\Espressif\tools\python\v6.1.1\venv\Scripts;C:\Espressif\tools\risc
 
 首次构建或修改 `sdkconfig.defaults` 后需执行 `set-target`（或删除 `sdkconfig` + `build/` 重新生成）。
 首次构建会从组件仓库下载 `espressif/esp-sr`（含 esp-dl），耗时较长。
-产物：`build/ESP32-S31-JARVIS.bin`（约 4.1 MB，factory 分区剩余约 34%）；`build/srmodels/srmodels.bin`（约 0.83 MB，写入 `model` 分区 0x610000）。
+产物：`build/ESP32-S31-JARVIS.bin`（约 1.9 MB / 0x1e3480，factory 分区剩余约 69%）；`build/srmodels/srmodels.bin`（约 0.83 MB，写入 `model` 分区 0x610000）。
+
+体积优化：`sdkconfig.defaults` 已启用 `CONFIG_ESPDL_COMPILE_STRIP=y`（按 WakeNet10 实际用到的算子/内核裁剪 esp-dl，省约 1.6 MB），并关闭未使用的音频编解码器（仅保留 Opus 语音与 MP3/FLAC/PCM/WAV 音乐解码，省约 0.4 MB）；两项合计使固件从约 4.1 MB 降到约 1.9 MB。
 `idf.py flash` 会自动同时烧录应用、分区表和 `srmodels.bin`；仅改了应用代码时可用 `idf.py app-flash` 快速升级。
 
 ## 使用流程

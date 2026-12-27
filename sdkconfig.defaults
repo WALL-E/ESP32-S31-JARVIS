@@ -50,6 +50,39 @@ CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 # Note: esp-sr bundles no "你好小张" model; custom wake words need Espressif training.
 CONFIG_SR_WN_WN10_NIHAOXIAOZHI=y
 
+# Compile-time esp-dl operator/kernel stripping: keep only what WakeNet10 uses
+# (esp-sr registers tool/esp-sr-req.yml automatically). Cuts ~1.5 MB of unused
+# convolution/attention kernels and C++ support code.
+CONFIG_ESPDL_COMPILE_STRIP=y
+
+# Audio codecs actually used by the firmware:
+#   decoder: Opus (voice downlink) + MP3/FLAC/PCM (U disk) + WAV container
+#   encoder: Opus (voice uplink)
+# Disable the rest (AAC/AMR/G.711/G.722/Vorbis/ADPCM/ALAC/SBC/LC3, M4A/TS/OGG).
+# CONFIG_AUDIO_DECODER_AAC_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_G711_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_AMRNB_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_AMRWB_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_VORBIS_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_ADPCM_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_ALAC_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_SBC_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_LC3_SUPPORT is not set
+# CONFIG_AUDIO_DECODER_G722_SUPPORT is not set
+# CONFIG_AUDIO_SIMPLE_DEC_M4A_SUPPORT is not set
+# CONFIG_AUDIO_SIMPLE_DEC_TS_SUPPORT is not set
+# CONFIG_AUDIO_SIMPLE_DEC_OGG_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_AAC_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_G711_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_AMRNB_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_AMRWB_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_ADPCM_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_ALAC_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_PCM_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_SBC_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_LC3_SUPPORT is not set
+# CONFIG_AUDIO_ENCODER_G722_SUPPORT is not set
+
 # Default speaker volume (0-100), adjustable at runtime via voice/MCP/Web.
 CONFIG_JARVIS_OUTPUT_VOLUME=90
 

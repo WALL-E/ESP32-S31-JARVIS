@@ -328,7 +328,7 @@ input:disabled{opacity:.55}
         <div class="status-text">
           <div class="label">Assistant Status</div>
           <h2 id="stateTitle">待命</h2>
-          <p id="stateDesc">说“Jarvis”或短按 BOOT 键开始对话</p>
+          <p id="stateDesc">说“你好小智”或短按 BOOT 键开始对话</p>
         </div>
         <div class="vol-bars" id="volBars" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
       </div>
@@ -351,7 +351,7 @@ input:disabled{opacity:.55}
 
     <section class="card convo">
       <div class="section-label" style="margin-bottom:4px"><span>最近对话</span><span id="wsFlag" style="letter-spacing:0;text-transform:none;font-weight:500">云端未连接</span></div>
-      <div id="convoEmpty" class="convo-empty">还没有对话记录，说一声“Jarvis”或按一下 BOOT 键吧。</div>
+      <div id="convoEmpty" class="convo-empty">还没有对话记录，说一声“你好小智”或按一下 BOOT 键吧。</div>
       <div class="bubble user hidden" id="userBubble">
         <div class="who">你</div>
         <div class="text" id="userText"></div>
@@ -367,7 +367,7 @@ input:disabled{opacity:.55}
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
         <div style="min-width:0;flex:1">
           <div id="musicName" style="font-size:15px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未在播放</div>
-          <div id="musicSub" style="font-size:12px;opacity:.72;margin-top:3px">把 FAT32 格式的 U 盘插入 USB Host 接口，说“Jarvis，播放音乐”</div>
+          <div id="musicSub" style="font-size:12px;opacity:.72;margin-top:3px">把 FAT32 格式的 U 盘插入 USB Host 接口，说“你好小智，播放音乐”</div>
         </div>
         <div style="display:flex;gap:8px">
           <button class="btn plain" id="musicPrev" type="button">上一首</button>
@@ -409,7 +409,7 @@ input:disabled{opacity:.55}
 
     <div class="hint">
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/></svg>
-      <div><b>使用方法：</b>待命时直接说“<b>Jarvis</b>”唤醒，听到“我在”后直接说话；也可以短按 <span class="kbd">BOOT</span> 开始聆听，再短按一次结束并发送。AI 回答时短按 <span class="kbd">BOOT</span> 可以打断并重新说话；回答结束后会自动继续聆听（连续对话，静默超时后回到唤醒待命）。插入 FAT32 U 盘后可说“播放音乐 / 下一首 / 暂停播放 / 大点声”，或让小智播放指定歌名。长按 <span class="kbd">BOOT</span> 约 10 秒进入配网模式。</div>
+      <div><b>使用方法：</b>待命时直接说“<b>你好小智</b>”唤醒，听到“我在”后直接说话；也可以短按 <span class="kbd">BOOT</span> 开始聆听，再短按一次结束并发送。AI 回答时短按 <span class="kbd">BOOT</span> 可以打断并重新说话；回答结束后会自动继续聆听（连续对话，静默超时后回到唤醒待命）。插入 FAT32 U 盘后可说“播放音乐 / 下一首 / 暂停播放 / 大点声”，或让小智播放指定歌名。长按 <span class="kbd">BOOT</span> 约 10 秒进入配网模式。</div>
     </div>
   </main>
 
@@ -456,7 +456,7 @@ input:disabled{opacity:.55}
     BOOT:         { title:"启动中",   desc:"正在初始化 JARVIS…",                   color:"#43e0ff", glow:"rgba(67,224,255,.22)",  pulse:"active" },
     PROVISIONING: { title:"连接云端", desc:"正在向小智云端获取设备配置…",         color:"#2ee6c5", glow:"rgba(46,230,197,.22)",  pulse:"active fast" },
     ACTIVATION:   { title:"等待激活", desc:"请在小智控制台绑定设备激活码",         color:"#ffc24b", glow:"rgba(255,194,75,.22)",  pulse:"fast" },
-    READY:        { title:"待命",     desc:"说“Jarvis”或短按 BOOT 键开始对话",  color:"#3ee08f", glow:"rgba(62,224,143,.20)",  pulse:"" },
+    READY:        { title:"待命",     desc:"说“你好小智”或短按 BOOT 键开始对话",  color:"#3ee08f", glow:"rgba(62,224,143,.20)",  pulse:"" },
     CONNECTING:   { title:"建立会话", desc:"正在连接小智云端语音通道…",           color:"#2bb8ff", glow:"rgba(43,184,255,.24)",  pulse:"active fast" },
     LISTENING:    { title:"正在聆听", desc:"说完停顿即可，也可短按 BOOT 发送",     color:"#43e0ff", glow:"rgba(67,224,255,.30)",  pulse:"active fast" },
     THINKING:     { title:"思考中",   desc:"小智正在理解你的问题并生成回答…",     color:"#a98bff", glow:"rgba(169,139,255,.26)", pulse:"active" },
@@ -577,7 +577,7 @@ input:disabled{opacity:.55}
       $("musicSub").textContent = tracks > 0 ? ("共 " + tracks + " 首，点击“播放”或用语音说“播放音乐”") : "U 盘里没有 MP3/WAV/FLAC 音乐文件";
     } else {
       $("musicName").textContent = "未在播放";
-      $("musicSub").textContent = "把 FAT32 格式的 U 盘插入 USB Host 接口，说“Jarvis，播放音乐”";
+      $("musicSub").textContent = "把 FAT32 格式的 U 盘插入 USB Host 接口，说“你好小智，播放音乐”";
     }
     $("musicToggle").textContent = m.state === "playing" ? "暂停" : "播放";
     var disabled = !mounted || tracks === 0;

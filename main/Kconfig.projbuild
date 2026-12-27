@@ -11,7 +11,7 @@ menu "JARVIS Voice Assistant"
     config JARVIS_OUTPUT_VOLUME
         int "Speaker output volume (0-100)"
         range 0 100
-        default 75
+        default 90
         help
             Digital volume passed to the ES8311 DAC. The NS4150B amplifier is
             enabled only while assistant audio is playing.

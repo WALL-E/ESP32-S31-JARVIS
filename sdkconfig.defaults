@@ -46,9 +46,12 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=15
 CONFIG_LOG_DEFAULT_LEVEL_INFO
 CONFIG_COMPILER_OPTIMIZATION_SIZE=y
 
-# Wake word "Jarvis" (WakeNet9, packed into the "model" partition by esp-sr).
+# Wake word "你好小智" (WakeNet10, packed into the "model" partition by esp-sr).
 # Note: esp-sr bundles no "你好小张" model; custom wake words need Espressif training.
-CONFIG_SR_WN_WN9_JARVIS_TTS=y
+CONFIG_SR_WN_WN10_NIHAOXIAOZHI=y
+
+# Default speaker volume (0-100), adjustable at runtime via voice/MCP/Web.
+CONFIG_JARVIS_OUTPUT_VOLUME=90
 
 # Continuous conversation: keep listening for a follow-up after each reply.
 CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC=12

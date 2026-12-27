@@ -1,8 +1,8 @@
 ﻿# ESP32-S31-Function-CoreBoard-1 has 16 MB flash.
-# 4 MB factory app leaves plenty of room for the firmware and future OTA work.
+# 6 MB factory app leaves room for the WakeNet10 esp-dl code and future OTA work.
 # Name, Type, SubType, Offset, Size, Flags
 nvs,      data, nvs,     0x9000,  0x6000,
 phy_init, data, phy,     0xf000,  0x1000,
-factory,  app,  factory, 0x10000, 0x400000,
+factory,  app,  factory, 0x10000, 0x600000,
 # esp-sr speech models (WakeNet "你好小智"), packed as srmodels.bin by the build.
-model,    data, spiffs,  0x410000, 0x200000,
+model,    data, spiffs,  0x610000, 0x200000,

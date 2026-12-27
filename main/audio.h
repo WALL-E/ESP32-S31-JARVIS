@@ -19,7 +19,7 @@ typedef void (*audio_wake_cb_t)(void);
  * word model and the audio tasks. */
 esp_err_t audio_init(void);
 
-/* Always-on wake word detection ("Jarvis"). While armed, the microphone is
+/* Always-on wake word detection ("你好小智"). While armed, the microphone is
  * captured continuously at 24 kHz, decimated to 16 kHz and fed to WakeNet.
  * cb is invoked from the capture task; it must return quickly. */
 esp_err_t audio_wake_word_start(audio_wake_cb_t cb);

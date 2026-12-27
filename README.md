@@ -8,7 +8,7 @@
 - **WiFi Portal 配网**：未配置或连接失败时自动开启热点 `JARVIS-XXXX`，访问 `http://192.168.4.1/` 即可扫描/选择网络并输入密码；支持 Captive Portal 自动弹窗（手机连上热点后自动跳出页面）。
 - **联网状态面板**：联网后在同一页面（`http://<设备IP>/`）展示配网/激活/对话状态、激活码、最近对话、WiFi 信号、设备信息与内存占用。
 - **小智云端对话**：OTA 引导获取 WebSocket 地址与 Token，未绑定设备时显示激活码并在设备绑定后自动继续；支持 Opus 语音上行 / 下行播放。
-- **语音唤醒词**：基于 esp-sr WakeNet9（模型 `wn9_jarvis_tts`）的离线唤醒，待命时直接说“**Jarvis**”即可开始对话，唤醒后播放“我在”提示音；模型存放在独立 `model` 分区（`build/srmodels/srmodels.bin`）。
+- **语音唤醒词**：基于 esp-sr WakeNet10（模型 `wn10_nihaoxiaozhi`）的离线唤醒，待命时直接说“**你好小智**”即可开始对话，唤醒后播放“我在”提示音；模型存放在独立 `model` 分区（`build/srmodels/srmodels.bin`）。
 - **连续对话**：每轮回答播放结束后自动重新打开麦克风（`listen start mode=auto`，由云端 VAD 判断说话结束），无需重复唤醒或按键；静默超过 `CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC`（默认 12 秒）后自动结束会话并回到唤醒待命。
 - **按键交互（BOOT 键，GPIO61）**：
   - 单击：待命时以按住说话模式开始聆听（`mode=manual`）→ 再点结束并发送；AI 回答过程中单击可打断（barge-in）并立即重新说话。
@@ -41,8 +41,8 @@
 
 ```
 CMakeLists.txt            顶层工程（版本 1.0.0）
-partitions.csv            nvs / phy_init / factory(4 MB) / model(2 MB)
-sdkconfig.defaults        16 MB Flash、Octal PSRAM、WiFi 缓冲、WakeNet9（Jarvis）等默认配置
+partitions.csv            nvs / phy_init / factory(6 MB) / model(2 MB)
+sdkconfig.defaults        16 MB Flash、Octal PSRAM、WiFi 缓冲、WakeNet10（你好小智）、默认音量 90 等默认配置
 tools/
   gen_prompt_header.py    将 Ogg/Opus 提示音转换为 C 头文件（生成 prompt_sound.h）
 main/
@@ -80,7 +80,7 @@ $env:PATH='C:\Espressif\tools\python\v6.1.1\venv\Scripts;C:\Espressif\tools\risc
 
 首次构建或修改 `sdkconfig.defaults` 后需执行 `set-target`（或删除 `sdkconfig` + `build/` 重新生成）。
 首次构建会从组件仓库下载 `espressif/esp-sr`（含 esp-dl），耗时较长。
-产物：`build/ESP32-S31-JARVIS.bin`（约 3.3 MB，factory 分区剩余约 21%）；`build/srmodels/srmodels.bin`（约 0.85 MB，写入 `model` 分区 0x410000）。
+产物：`build/ESP32-S31-JARVIS.bin`（约 4.1 MB，factory 分区剩余约 34%）；`build/srmodels/srmodels.bin`（约 0.83 MB，写入 `model` 分区 0x610000）。
 `idf.py flash` 会自动同时烧录应用、分区表和 `srmodels.bin`；仅改了应用代码时可用 `idf.py app-flash` 快速升级。
 
 ## 使用流程
@@ -99,9 +99,9 @@ $env:PATH='C:\Espressif\tools\python\v6.1.1\venv\Scripts;C:\Espressif\tools\risc
 
 ### 3. 对话（语音唤醒 + 连续对话）
 
-待命状态下（状态灯绿色暗亮，串口已打印 `Wake word "Jarvis" ready` 与 `Wake word listening armed`）：
+待命状态下（状态灯绿色暗亮，串口已打印 `Wake word "你好小智" ready` 与 `Wake word listening armed`）：
 
-1. 直接说 **“Jarvis”**：设备检测到唤醒词后播放提示音“我在”，连接云端语音通道并自动开始聆听（`mode=auto`）。听到“我在”后直接说出问题，停顿后云端 VAD 会自动判断说话结束并生成回答。
+1. 直接说 **“你好小智”**：设备检测到唤醒词后播放提示音“我在”，连接云端语音通道并自动开始聆听（`mode=auto`）。听到“我在”后直接说出问题，停顿后云端 VAD 会自动判断说话结束并生成回答。
 2. 回答播放结束后**自动继续聆听**（连续对话，状态回到“正在聆听”），可以直接追问，无需再次唤醒；静默超过 `CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC` 秒后会话自动结束，回到待命并重新武装唤醒词。
 3. 也可以用 BOOT 键：待命时短按进入按住说话模式（`mode=manual`），再短按发送；回答过程中短按可打断并重新说话；连续对话静默等待时短按会结束本次会话回到待命。
 
@@ -138,9 +138,9 @@ curl -X POST http://<设备IP>/api/wifi/forget
 ## 配置项（menuconfig）
 
 - `CONFIG_JARVIS_OTA_URL`：小智 OTA 地址，默认 `https://api.tenclass.net/xiaozhi/ota/`。
-- `CONFIG_JARVIS_OUTPUT_VOLUME`：播放音量 0-100，默认 75。
+- `CONFIG_JARVIS_OUTPUT_VOLUME`：播放音量 0-100，默认 90（运行中可通过语音 / MCP / Web 调整）。
 - `CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC`：连续对话静默超时（秒），默认 12。
-- `CONFIG_SR_WN_WN9_JARVIS_TTS`：在 menuconfig `ESP Speech Recognition` 中启用 WakeNet9“Jarvis”模型（默认已开启）。esp-sr 自带模型中没有“你好小张”，若要改用该唤醒词需向乐鑫申请定制模型后替换 `wake_word.h` 中的模型名与显示文本。
+- `CONFIG_SR_WN_WN10_NIHAOXIAOZHI`：在 menuconfig `ESP Speech Recognition → Load Multiple Wake Words` 中启用 WakeNet10“你好小智”模型（默认已开启）。要换其他内置唤醒词，改 `main/wake_word.h` 中的模型名/显示文本并同步切换该配置；任意自定义词需向乐鑫申请定制模型。
 
 ## 状态灯
 
@@ -161,6 +161,6 @@ curl -X POST http://<设备IP>/api/wifi/forget
 - **配网热点不出现 / 保存后热点又出现**：表示路由器连接失败。日志显示 `Associated ...` 但 `DHCP did not complete` 时说明 WiFi 已关联成功、只是没拿到 IP：常见原因是家里有多台路由器组成双 NAT/多个 DHCP 服务器，设备可能从错误的 DHCP 拿到冲突地址；保留一台主路由（或把二级路由改为 AP/桥接模式）即可。密码错误会显示 `disconnect reason 2`/`15`，信号弱会显示认证超时。
 - **面板显示“等待激活”**：到 <https://xiaozhi.me/> 控制台添加设备并输入面板上的激活码。
 - **串口日志无输出 / 编译找不到 gcc**：需按上文显式设置 IDF 环境变量并先执行 `set-target esp32s31`。
-- **唤醒词无反应**：先看启动日志是否出现 `Wake word "Jarvis" ready` 和待命后的 `Wake word listening armed`。若出现 `No speech models found in the "model" partition`，说明模型分区没有烧录，请执行一次完整的 `idf.py -p COMx flash`（不要只用 `app-flash`）确认日志里有 `Writing 'srmodels/srmodels.bin' at 0x00410000`；若创建模型失败，检查 `sdkconfig` 中 `CONFIG_SR_WN_WN9_JARVIS_TTS=y` 且 `partitions.csv` 中有 `model` 分区。
+- **唤醒词无反应**：先看启动日志是否出现 `Wake word "你好小智" ready` 和待命后的 `Wake word listening armed`。若出现 `No speech models found in the "model" partition`，说明模型分区没有烧录，请执行一次完整的 `idf.py -p COMx flash`（不要只用 `app-flash`）确认日志里有 `Writing 'srmodels/srmodels.bin' at 0x00610000`；若创建模型失败，检查 `sdkconfig` 中 `CONFIG_SR_WN_WN10_NIHAOXIAOZHI=y` 且 `partitions.csv` 中有 `model` 分区。
 - **唤醒后没有回应/连续对话长时间不结束**：确认日志出现 `Follow-up window expired` 后是否回到待命；若云端在 `mode=auto` 下不主动判断说话结束，可查看 `stt`/`tts` 日志并把日志发出来定位。
 - **U 盘不识别 / 无法播放**：确认 U 盘为 FAT32 且插在 USB Host/OTG 口；启动或插入后日志应出现 `U disk mounted` 与 `Music library: N track(s) found on /usb`。若某首歌被跳过，日志会给出原因（如 `Unsupported 32-bit audio`、`Decode error`）；FLAC/WAV/MP3 均直接由设备解码，不需要云端参与。播放时也可以打开面板上的“U 盘音乐”卡片，或用 `GET /api/music`、`POST /api/music/control` 调试。

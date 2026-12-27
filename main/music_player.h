@@ -77,6 +77,6 @@ void music_player_pause_for_voice(void);
 void music_player_resume_after_voice(void);
 bool music_player_paused_by_voice(void);
 
-/* STT keyword interception (fast local commands without the cloud LLM). */
-music_intent_t music_player_parse_stt(const char *text, char *name_out, size_t name_size);
+/* Executes a parsed voice intent against the transport controls. Text-to-intent
+ * parsing lives in music_intent.[ch]. */
 bool music_player_execute_intent(music_intent_t intent, const char *name);

@@ -1,8 +1,10 @@
 #include "assistant.h"
 #include "audio.h"
 #include "board_config.h"
+#include "local_cmd.h"
 #include "mcp_server.h"
 #include "music_player.h"
+#include "ota_client.h"
 #include "prompt_sound.h"
 #include "status_led.h"
 #include "wake_word.h"
@@ -18,26 +20,20 @@
 #include "cJSON.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
-#include "esp_chip_info.h"
 #include "esp_crt_bundle.h"
 #include "esp_flash.h"
-#include "esp_heap_caps.h"
-#include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_mac.h"
-#include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
-#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
-#include "nvs_flash.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "assistant";
@@ -56,8 +52,9 @@ static const char *TAG = "assistant";
 #define FOLLOWUP_TIMEOUT_US     ((int64_t)CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC * 1000000)
 /* When the user did speak but the cloud stays silent, give it this long. */
 #define FOLLOWUP_REPLY_TIMEOUT_US   25000000
+/* Safety net for a cloud that never answers a finished utterance. */
+#define THINKING_TIMEOUT_US         25000000LL
 
-#define OTA_RESPONSE_MAX        4096
 #define WS_TEXT_MAX             8192
 #define WS_RX_OPUS_MAX          2048
 
@@ -117,29 +114,12 @@ static int64_t s_listen_since_us;
 static int64_t s_last_voice_us;
 static bool s_listen_heard_speech;
 
-/* Local voice commands matched from the cloud STT transcript (music / volume).
- * Produced on the WebSocket task, consumed by the supervisor task. */
-typedef enum {
-    LC_NONE = 0,
-    LC_MUSIC_PLAY,
-    LC_MUSIC_PLAY_SONG,
-    LC_MUSIC_PAUSE,
-    LC_MUSIC_RESUME,
-    LC_MUSIC_STOP,
-    LC_MUSIC_NEXT,
-    LC_MUSIC_PREV,
-    LC_VOL_UP,
-    LC_VOL_DOWN,
-    LC_VOL_SET,
-} local_cmd_kind_t;
-
+/* Event queued for the supervisor task. Local commands carry their payload
+ * inline instead of sharing a lock-protected global. */
 typedef struct {
-    local_cmd_kind_t kind;
-    int value;
-    char name[MUSIC_TRACK_NAME_MAX];
-} local_cmd_t;
-
-static local_cmd_t s_local_cmd;
+    uint8_t type;
+    local_cmd_t cmd;
+} assistant_event_t;
 
 /* Machine-readable state name; the web UI maps it to localized titles. */
 static const char *state_to_text(assistant_state_t state)
@@ -300,240 +280,61 @@ void assistant_get_status(assistant_status_t *out)
 }
 
 /* ------------------------------------------------------------------------- */
-/* HTTPS helpers (OTA bootstrap + activation)                                */
+/* Cloud bootstrap (OTA config / activation)                                 */
 /* ------------------------------------------------------------------------- */
 
-typedef struct {
-    char *buf;
-    size_t cap;
-    size_t len;
-} http_resp_ctx_t;
-
-static esp_err_t http_event_handler(esp_http_client_event_t *evt)
+static void fill_ota_device(ota_device_info_t *dev)
 {
-    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->user_data != NULL && evt->data_len > 0) {
-        http_resp_ctx_t *ctx = (http_resp_ctx_t *)evt->user_data;
-        if (ctx->len + (size_t)evt->data_len < ctx->cap) {
-            memcpy(ctx->buf + ctx->len, evt->data, (size_t)evt->data_len);
-            ctx->len += (size_t)evt->data_len;
-            ctx->buf[ctx->len] = '\0';
-        }
-    }
-    return ESP_OK;
-}
-
-/* Returns HTTP status code, or -1 on transport error. */
-static int https_post_json(const char *url, const char *body, char *resp, size_t resp_size)
-{
-    http_resp_ctx_t ctx = {.buf = resp, .cap = resp_size, .len = 0};
-    if (resp_size > 0) {
-        resp[0] = '\0';
-    }
-
-    esp_http_client_config_t cfg = {
-        .url = url,
-        .method = HTTP_METHOD_POST,
-        .timeout_ms = 12000,
-        .event_handler = http_event_handler,
-        .user_data = &ctx,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .buffer_size = 2048,
-        .buffer_size_tx = 2048,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client == NULL) {
-        return -1;
-    }
-    esp_http_client_set_header(client, "Content-Type", "application/json");
-    esp_http_client_set_header(client, "Accept", "application/json");
-    esp_http_client_set_header(client, "Device-Id", s_mac_str);
-    esp_http_client_set_header(client, "Client-Id", s_uuid);
-    esp_http_client_set_header(client, "Activation-Version", "1");
-    esp_http_client_set_header(client, "Accept-Language", "zh-CN");
-    esp_http_client_set_header(client, "User-Agent", s_user_agent);
-
-    esp_http_client_set_post_field(client, body, (int)strlen(body));
-    esp_err_t err = esp_http_client_perform(client);
-    int status = -1;
-    if (err == ESP_OK) {
-        status = esp_http_client_get_status_code(client);
-    } else {
-        ESP_LOGW(TAG, "HTTP POST %s failed: %s", url, esp_err_to_name(err));
-    }
-    esp_http_client_cleanup(client);
-    return status;
-}
-
-static char *build_ota_body(void)
-{
-    cJSON *root = cJSON_CreateObject();
-    if (root == NULL) {
-        return NULL;
-    }
-    cJSON_AddNumberToObject(root, "version", 2);
-    cJSON_AddStringToObject(root, "language", "zh-CN");
-    cJSON_AddNumberToObject(root, "flash_size", (double)s_flash_size);
-    char heap_str[24];
-    snprintf(heap_str, sizeof(heap_str), "%u", (unsigned)esp_get_minimum_free_heap_size());
-    cJSON_AddStringToObject(root, "minimum_free_heap_size", heap_str);
-    cJSON_AddStringToObject(root, "mac_address", s_mac_str);
-    cJSON_AddStringToObject(root, "uuid", s_uuid);
-    cJSON_AddStringToObject(root, "chip_model_name", CONFIG_IDF_TARGET);
-
-    esp_chip_info_t chip;
-    esp_chip_info(&chip);
-    cJSON *chip_info = cJSON_AddObjectToObject(root, "chip_info");
-    cJSON_AddNumberToObject(chip_info, "model", chip.model);
-    cJSON_AddNumberToObject(chip_info, "cores", chip.cores);
-    cJSON_AddNumberToObject(chip_info, "revision", chip.revision);
-    cJSON_AddNumberToObject(chip_info, "features", chip.features);
-
-    const esp_app_desc_t *desc = esp_app_get_description();
-    cJSON *app = cJSON_AddObjectToObject(root, "application");
-    cJSON_AddStringToObject(app, "name", desc->project_name);
-    cJSON_AddStringToObject(app, "version", desc->version);
-    char compile_time[64];
-    snprintf(compile_time, sizeof(compile_time), "%sT%sZ", desc->date, desc->time);
-    cJSON_AddStringToObject(app, "compile_time", compile_time);
-    cJSON_AddStringToObject(app, "idf_version", desc->idf_ver);
-    char sha[65];
-    for (int i = 0; i < 32; ++i) {
-        snprintf(sha + i * 2, 3, "%02x", desc->app_elf_sha256[i]);
-    }
-    cJSON_AddStringToObject(app, "elf_sha256", sha);
-
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    cJSON *ota = cJSON_AddObjectToObject(root, "ota");
-    cJSON_AddStringToObject(ota, "label", running != NULL ? running->label : "factory");
-
-    cJSON *board = cJSON_AddObjectToObject(root, "board");
-    cJSON_AddStringToObject(board, "type", BOARD_TYPE);
-    cJSON_AddStringToObject(board, "name", BOARD_NAME);
-    cJSON_AddStringToObject(board, "manufacturer", "espressif");
-    cJSON_AddStringToObject(board, "ssid", wifi_portal_get_ssid());
-    cJSON_AddNumberToObject(board, "rssi", wifi_portal_get_rssi());
-    cJSON_AddStringToObject(board, "ip", wifi_portal_get_ip());
-    cJSON_AddStringToObject(board, "mac", s_mac_str);
-
-    cJSON *protocol = cJSON_AddObjectToObject(root, "protocol");
-    cJSON *features = cJSON_AddObjectToObject(protocol, "features");
-    cJSON_AddBoolToObject(features, "mcp", true);
-    cJSON_AddBoolToObject(features, "mcp_20260728", false);
-    cJSON_AddBoolToObject(features, "udp_probe", false);
-    cJSON_AddBoolToObject(features, "aec", false);
-    cJSON_AddBoolToObject(features, "glyph_push", false);
-
-    char *text = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return text;
+    memset(dev, 0, sizeof(*dev));
+    strlcpy(dev->mac, s_mac_str, sizeof(dev->mac));
+    strlcpy(dev->uuid, s_uuid, sizeof(dev->uuid));
+    dev->user_agent = s_user_agent;
+    dev->flash_size = s_flash_size;
+    dev->wifi_ssid = wifi_portal_get_ssid();
+    dev->wifi_rssi = wifi_portal_get_rssi();
+    dev->wifi_ip = wifi_portal_get_ip();
 }
 
 /* Returns 0 = ready with ws config, 1 = activation cycle finished (re-query), 2 = failure (retry). */
 static int ota_bootstrap_once(char *err, size_t err_size)
 {
-    char *body = build_ota_body();
-    if (body == NULL) {
-        snprintf(err, err_size, "无法构建设备信息");
-        return 2;
-    }
-    char *resp = calloc(1, OTA_RESPONSE_MAX);
-    if (resp == NULL) {
-        cJSON_free(body);
-        snprintf(err, err_size, "内存不足");
-        return 2;
-    }
+    ota_device_info_t dev;
+    fill_ota_device(&dev);
 
-    const char *ota_url = CONFIG_JARVIS_OTA_URL;
-    int status = https_post_json(ota_url, body, resp, OTA_RESPONSE_MAX);
-    cJSON_free(body);
-
-    if (status < 0) {
-        snprintf(err, err_size, "无法连接小智云端，请检查网络连接");
-        free(resp);
-        return 2;
-    }
-    if (status != 200) {
-        snprintf(err, err_size, "小智云端返回异常状态 (HTTP %d)", status);
-        free(resp);
-        return 2;
-    }
-
-    cJSON *root = cJSON_Parse(resp);
-    free(resp);
-    if (root == NULL) {
-        snprintf(err, err_size, "云端响应解析失败");
-        return 2;
-    }
-
-    cJSON *activation = cJSON_GetObjectItem(root, "activation");
-    cJSON *code = cJSON_IsObject(activation) ? cJSON_GetObjectItem(activation, "code") : NULL;
-    if (cJSON_IsString(code) && code->valuestring[0] != '\0') {
-        cJSON *message = cJSON_GetObjectItem(activation, "message");
-        const char *msg = cJSON_IsString(message) ? message->valuestring : "请在 xiaozhi.me 控制台添加设备";
-        set_activation_fields(code->valuestring, msg);
-        assistant_set_state(ASSISTANT_STATE_ACTIVATION, NULL);
-        ESP_LOGW(TAG, "==================== XIAOZHI ACTIVATION ====================");
-        ESP_LOGW(TAG, "  Activation code : %s", code->valuestring);
-        ESP_LOGW(TAG, "  Message         : %s", msg);
-        ESP_LOGW(TAG, "  Open https://xiaozhi.me/ and bind this device with the code above.");
-        ESP_LOGW(TAG, "============================================================");
-        cJSON_Delete(root);
-
-        char activate_url[200];
-        snprintf(activate_url, sizeof(activate_url), "%s%s", ota_url,
-                 (ota_url[0] != '\0' && ota_url[strlen(ota_url) - 1] == '/') ? "activate" : "/activate");
-        char *act_resp = calloc(1, 1024);
-        if (act_resp == NULL) {
-            return 1;
-        }
-        for (int attempt = 0; attempt < 10; ++attempt) {
-            vTaskDelay(pdMS_TO_TICKS(3000));
-            int st = https_post_json(activate_url, "{}", act_resp, 1024);
-            if (st == 200) {
-                ESP_LOGI(TAG, "Device activated successfully");
-                set_activation_fields(NULL, NULL);
-                free(act_resp);
-                return 1;
-            }
-            if (st == 202) {
-                ESP_LOGI(TAG, "Waiting for activation in xiaozhi.me console (%d/10)...", attempt + 1);
-                continue;
-            }
-            ESP_LOGW(TAG, "Activation check returned HTTP %d", st);
-            break;
-        }
-        free(act_resp);
-        return 1;
-    }
-
-    cJSON *websocket = cJSON_GetObjectItem(root, "websocket");
-    cJSON *url = cJSON_GetObjectItem(websocket, "url");
-    if (cJSON_IsObject(websocket) && cJSON_IsString(url) && url->valuestring[0] != '\0') {
-        strlcpy(s_ws_url, url->valuestring, sizeof(s_ws_url));
-        cJSON *token = cJSON_GetObjectItem(websocket, "token");
-        if (cJSON_IsString(token)) {
-            strlcpy(s_ws_token, token->valuestring, sizeof(s_ws_token));
-        } else {
-            s_ws_token[0] = '\0';
-        }
-        cJSON *version = cJSON_GetObjectItem(websocket, "version");
-        s_ws_protocol_version = cJSON_IsNumber(version) ? version->valueint : 1;
-        if (s_ws_protocol_version < 1 || s_ws_protocol_version > 3) {
-            s_ws_protocol_version = 1;
-        }
+    ota_ws_info_t ws;
+    memset(&ws, 0, sizeof(ws));
+    char code[16] = {0};
+    char msg[160] = {0};
+    ota_fetch_result_t result = ota_client_fetch(&dev, CONFIG_JARVIS_OTA_URL, &ws,
+                                                 code, sizeof(code), msg, sizeof(msg), err, err_size);
+    if (result == OTA_FETCH_READY) {
+        strlcpy(s_ws_url, ws.url, sizeof(s_ws_url));
+        strlcpy(s_ws_token, ws.token, sizeof(s_ws_token));
+        s_ws_protocol_version = ws.protocol_version;
         set_activation_fields(NULL, NULL);
         xSemaphoreTake(s_lock, portMAX_DELAY);
         strlcpy(s_st.ws_url, s_ws_url, sizeof(s_st.ws_url));
         xSemaphoreGive(s_lock);
-
         ESP_LOGI(TAG, "Cloud config ready: websocket=%s protocol=%d token=%s",
                  s_ws_url, s_ws_protocol_version, s_ws_token[0] != '\0' ? "yes" : "no");
-        cJSON_Delete(root);
         return 0;
     }
 
-    cJSON_Delete(root);
-    snprintf(err, err_size, "云端未下发 WebSocket 配置，请确认设备已绑定小智账号");
+    if (result == OTA_FETCH_ACTIVATION) {
+        set_activation_fields(code, msg);
+        assistant_set_state(ASSISTANT_STATE_ACTIVATION, NULL);
+        ESP_LOGW(TAG, "==================== XIAOZHI ACTIVATION ====================");
+        ESP_LOGW(TAG, "  Activation code : %s", code);
+        ESP_LOGW(TAG, "  Message         : %s", msg);
+        ESP_LOGW(TAG, "  Open https://xiaozhi.me/ and bind this device with the code above.");
+        ESP_LOGW(TAG, "============================================================");
+        if (ota_client_wait_activation(&dev, CONFIG_JARVIS_OTA_URL)) {
+            ESP_LOGI(TAG, "Device activated successfully");
+            set_activation_fields(NULL, NULL);
+        }
+        return 1;
+    }
+
     return 2;
 }
 
@@ -628,59 +429,18 @@ static bool ws_send_mcp_json(const char *payload)
     return ok;
 }
 
-static bool parse_volume_command(const char *text, local_cmd_kind_t *kind, int *value)
+/* Posts a lightweight event (button / wake word) to the supervisor task. */
+static void post_event(uint8_t type)
 {
-    static const char *const up[] = {
-        "大点声", "大声点", "声音大一点", "声音大点", "音量调大", "调大音量", "音量增大", "音量大点", "调高音量", "声音调大",
-    };
-    static const char *const down[] = {
-        "小点声", "小声点", "声音小一点", "声音小点", "音量调小", "调小音量", "音量减小", "音量小点", "调低音量", "声音调小",
-    };
-    static const char *const mute[] = {"静音", "关闭声音", "音量最小", "音量调到最小"};
-    static const char *const max[] = {"最大音量", "音量最大", "音量调到最大"};
-
-    for (size_t i = 0; i < sizeof(max) / sizeof(max[0]); ++i) {
-        if (strstr(text, max[i]) != NULL) {
-            *kind = LC_VOL_SET;
-            *value = 100;
-            return true;
-        }
+    if (s_evt_q == NULL) {
+        return;
     }
-    for (size_t i = 0; i < sizeof(mute) / sizeof(mute[0]); ++i) {
-        if (strstr(text, mute[i]) != NULL) {
-            *kind = LC_VOL_SET;
-            *value = 0;
-            return true;
-        }
+    assistant_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = type;
+    if (xQueueSend(s_evt_q, &ev, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Event queue full; dropped event %u", (unsigned)type);
     }
-    const char *p = strstr(text, "音量");
-    if (p != NULL) {
-        const char *q = p;
-        while (*q != '\0' && (*q < '0' || *q > '9')) {
-            q++;
-        }
-        if (*q >= '0' && *q <= '9') {
-            int v = atoi(q);
-            if (v >= 0 && v <= 100) {
-                *kind = LC_VOL_SET;
-                *value = v;
-                return true;
-            }
-        }
-    }
-    for (size_t i = 0; i < sizeof(up) / sizeof(up[0]); ++i) {
-        if (strstr(text, up[i]) != NULL) {
-            *kind = LC_VOL_UP;
-            return true;
-        }
-    }
-    for (size_t i = 0; i < sizeof(down) / sizeof(down[0]); ++i) {
-        if (strstr(text, down[i]) != NULL) {
-            *kind = LC_VOL_DOWN;
-            return true;
-        }
-    }
-    return false;
 }
 
 /* Matches STT text against local music/volume commands. Returns true when the
@@ -690,33 +450,17 @@ static bool queue_local_command(const char *text)
     if (text == NULL || s_evt_q == NULL) {
         return false;
     }
-    char name[MUSIC_TRACK_NAME_MAX] = {0};
-    music_intent_t mi = music_player_parse_stt(text, name, sizeof(name));
-    local_cmd_kind_t kind = LC_NONE;
-    int value = 0;
-    switch (mi) {
-    case MUSIC_INTENT_PLAY: kind = LC_MUSIC_PLAY; break;
-    case MUSIC_INTENT_PLAY_SONG: kind = LC_MUSIC_PLAY_SONG; break;
-    case MUSIC_INTENT_PAUSE: kind = LC_MUSIC_PAUSE; break;
-    case MUSIC_INTENT_RESUME: kind = LC_MUSIC_RESUME; break;
-    case MUSIC_INTENT_STOP: kind = LC_MUSIC_STOP; break;
-    case MUSIC_INTENT_NEXT: kind = LC_MUSIC_NEXT; break;
-    case MUSIC_INTENT_PREV: kind = LC_MUSIC_PREV; break;
-    default: break;
-    }
-    if (kind == LC_NONE && !parse_volume_command(text, &kind, &value)) {
+    assistant_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    if (!local_cmd_parse(text, &ev.cmd)) {
         return false;
     }
-
-    xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_local_cmd.kind = kind;
-    s_local_cmd.value = value;
-    strlcpy(s_local_cmd.name, name, sizeof(s_local_cmd.name));
-    xSemaphoreGive(s_lock);
-
-    uint8_t ev = EVENT_LOCAL_CMD;
-    xQueueSend(s_evt_q, &ev, 0);
-    ESP_LOGI(TAG, "STT \"%s\" matched local command %d", text, (int)kind);
+    ev.type = EVENT_LOCAL_CMD;
+    if (xQueueSend(s_evt_q, &ev, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Event queue full; local command dropped");
+        return false;
+    }
+    ESP_LOGI(TAG, "STT \"%s\" matched local command %s", text, local_cmd_name(ev.cmd.kind));
     return true;
 }
 
@@ -1111,10 +855,7 @@ static void disarm_wake_word(void)
 
 static void wake_word_event_cb(void)
 {
-    uint8_t ev = EVENT_WAKE_WORD;
-    if (s_evt_q != NULL) {
-        xQueueSend(s_evt_q, &ev, 0);
-    }
+    post_event(EVENT_WAKE_WORD);
 }
 
 static bool start_capture_listening(bool auto_mode)
@@ -1317,8 +1058,7 @@ static void button_task(void *arg)
             } else {
                 int64_t held = esp_timer_get_time() - press_start;
                 if (!long_fired && held >= 40000) {
-                    uint8_t ev = EVENT_BUTTON;
-                    xQueueSend(s_evt_q, &ev, 0);
+                    post_event(EVENT_BUTTON);
                 }
             }
         }
@@ -1329,59 +1069,6 @@ static void button_task(void *arg)
             wifi_portal_forget_and_restart();
             vTaskDelay(pdMS_TO_TICKS(1500));
         }
-    }
-}
-
-/* Runs the matched local command on the supervisor task (after the cloud
- * session has been closed). */
-static void execute_local_command(const local_cmd_t *cmd)
-{
-    bool ok = false;
-    switch (cmd->kind) {
-    case LC_MUSIC_PLAY:
-        ok = music_player_execute_intent(MUSIC_INTENT_PLAY, NULL);
-        break;
-    case LC_MUSIC_PLAY_SONG:
-        ok = music_player_execute_intent(MUSIC_INTENT_PLAY_SONG, cmd->name);
-        break;
-    case LC_MUSIC_PAUSE:
-        ok = music_player_execute_intent(MUSIC_INTENT_PAUSE, NULL);
-        break;
-    case LC_MUSIC_RESUME:
-        ok = music_player_execute_intent(MUSIC_INTENT_RESUME, NULL);
-        break;
-    case LC_MUSIC_STOP:
-        ok = music_player_execute_intent(MUSIC_INTENT_STOP, NULL);
-        break;
-    case LC_MUSIC_NEXT:
-        ok = music_player_execute_intent(MUSIC_INTENT_NEXT, NULL);
-        break;
-    case LC_MUSIC_PREV:
-        ok = music_player_execute_intent(MUSIC_INTENT_PREV, NULL);
-        break;
-    case LC_VOL_UP: {
-        int v = audio_get_volume() + 10;
-        audio_set_volume(v > 100 ? 100 : v);
-        ok = true;
-        break;
-    }
-    case LC_VOL_DOWN: {
-        int v = audio_get_volume() - 10;
-        audio_set_volume(v < 0 ? 0 : v);
-        ok = true;
-        break;
-    }
-    case LC_VOL_SET:
-        audio_set_volume(cmd->value);
-        ok = true;
-        break;
-    default:
-        break;
-    }
-    if (cmd->kind == LC_MUSIC_PLAY_SONG) {
-        ESP_LOGI(TAG, "Local command %d (\"%s\") -> %s", (int)cmd->kind, cmd->name, ok ? "ok" : "failed");
-    } else {
-        ESP_LOGI(TAG, "Local command %d -> %s", (int)cmd->kind, ok ? "ok" : "failed");
     }
 }
 
@@ -1397,7 +1084,8 @@ static void assistant_task(void *arg)
     xQueueReset(s_evt_q); /* drop any presses made while bootstrapping */
 
     for (;;) {
-        uint8_t ev = 0;
+        assistant_event_t ev;
+        memset(&ev, 0, sizeof(ev));
         bool got_event = xQueueReceive(s_evt_q, &ev, pdMS_TO_TICKS(30)) == pdTRUE;
 
         assistant_state_t state;
@@ -1452,7 +1140,7 @@ static void assistant_task(void *arg)
         }
 
         /* Safety net: do not stay in THINKING forever if the cloud goes silent. */
-        if (state == ASSISTANT_STATE_THINKING && (esp_timer_get_time() - thinking_since) > 25000000LL) {
+        if (state == ASSISTANT_STATE_THINKING && (esp_timer_get_time() - thinking_since) > THINKING_TIMEOUT_US) {
             ws_send_abort();
             ws_close_client();
             assistant_set_state(ASSISTANT_STATE_ERROR, "云端响应超时，请再按一次 BOOT 键重试");
@@ -1478,21 +1166,20 @@ static void assistant_task(void *arg)
             continue;
         }
 
-        if (ev == EVENT_LOCAL_CMD) {
-            local_cmd_t cmd;
-            xSemaphoreTake(s_lock, portMAX_DELAY);
-            cmd = s_local_cmd;
-            s_local_cmd.kind = LC_NONE;
-            xSemaphoreGive(s_lock);
-            if (cmd.kind != LC_NONE) {
-                ws_send_abort();
-                end_conversation();
-                execute_local_command(&cmd);
+        if (ev.type == EVENT_LOCAL_CMD) {
+            ws_send_abort();
+            end_conversation();
+            bool ok = local_cmd_execute(&ev.cmd);
+            if (ev.cmd.kind == LOCAL_CMD_MUSIC_PLAY_SONG) {
+                ESP_LOGI(TAG, "Local command %s (\"%s\") -> %s", local_cmd_name(ev.cmd.kind), ev.cmd.name,
+                         ok ? "ok" : "failed");
+            } else {
+                ESP_LOGI(TAG, "Local command %s -> %s", local_cmd_name(ev.cmd.kind), ok ? "ok" : "failed");
             }
             continue;
         }
 
-        if (ev == EVENT_WAKE_WORD) {
+        if (ev.type == EVENT_WAKE_WORD) {
             if (state == ASSISTANT_STATE_READY) {
                 start_turn(true);
             }
@@ -1528,7 +1215,7 @@ void assistant_start(void)
     if (s_lock == NULL) {
         assistant_init();
     }
-    s_evt_q = xQueueCreate(8, sizeof(uint8_t));
+    s_evt_q = xQueueCreate(8, sizeof(assistant_event_t));
     if (xTaskCreate(button_task, "boot_button", 3072, NULL, 6, NULL) != pdPASS ||
         xTaskCreate(assistant_task, "assistant", 16384, NULL, 6, NULL) != pdPASS) {
         ESP_LOGE(TAG, "Failed to create assistant tasks");

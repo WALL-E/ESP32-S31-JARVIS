@@ -2,13 +2,13 @@
 
 #include <dirent.h>
 #include <errno.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 
+#include "app_util.h"
 #include "audio.h"
 #include "board_config.h"
 #include "esp_audio_dec_default.h"
@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "pcm_utils.h"
 #include "usb_storage.h"
 
 static const char *TAG = "music";
@@ -235,108 +236,6 @@ static void on_usb_event(bool mounted)
     } else if (was_active) {
         ESP_LOGI(TAG, "Playback stopped: U disk removed");
     }
-}
-
-/* ------------------------------------------------------------------------- */
-/* Resampling: linear interpolation to 24 kHz mono                           */
-/* ------------------------------------------------------------------------- */
-
-typedef struct {
-    uint32_t src_rate;
-    double step;
-    double pos;
-    int16_t prev;
-    bool has_prev;
-} resampler_t;
-
-static void resampler_init(resampler_t *r, uint32_t src_rate)
-{
-    r->src_rate = src_rate;
-    r->step = (double)src_rate / (double)AUDIO_SAMPLE_RATE;
-    r->pos = 0.0;
-    r->prev = 0;
-    r->has_prev = false;
-}
-
-static int resampler_process(resampler_t *r, const int16_t *in, int n, int16_t *out, int out_cap)
-{
-    if (n <= 0) {
-        return 0;
-    }
-    if (r->src_rate == AUDIO_SAMPLE_RATE) {
-        int m = n < out_cap ? n : out_cap;
-        memcpy(out, in, (size_t)m * sizeof(int16_t));
-        return m;
-    }
-
-    int o = 0;
-    double p = r->pos;
-    while (o < out_cap && p < (double)n) {
-        int i0 = (int)floor(p);
-        double frac = p - (double)i0;
-        int16_t a;
-        int16_t b;
-        if (i0 < 0) {
-            if (!r->has_prev) {
-                p += r->step;
-                continue;
-            }
-            a = r->prev;
-            b = in[0];
-        } else if (i0 >= n - 1) {
-            /* Needs the first sample of the next chunk; resume there. */
-            break;
-        } else {
-            a = in[i0];
-            b = in[i0 + 1];
-        }
-        out[o++] = (int16_t)(a + (int32_t)((double)(b - a) * frac));
-        p += r->step;
-    }
-    r->pos = p - (double)n;
-    r->prev = in[n - 1];
-    r->has_prev = true;
-    return o;
-}
-
-static int downmix_to_mono(const int16_t *src, int frames, int channels, int16_t *dst)
-{
-    if (channels <= 1) {
-        memcpy(dst, src, (size_t)frames * sizeof(int16_t));
-        return frames;
-    }
-    for (int i = 0; i < frames; ++i) {
-        int sum = 0;
-        for (int c = 0; c < channels; ++c) {
-            sum += src[i * channels + c];
-        }
-        dst[i] = (int16_t)(sum / channels);
-    }
-    return frames;
-}
-
-/* 24-bit packed little-endian PCM -> 16-bit mono (takes the top 16 bits). */
-static int downmix_24_to_mono(const uint8_t *src, int frames, int channels, int16_t *dst)
-{
-    for (int i = 0; i < frames; ++i) {
-        int sum = 0;
-        for (int c = 0; c < channels; ++c) {
-            const uint8_t *p = src + ((size_t)i * channels + c) * 3;
-            int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
-            if (v & 0x800000) {
-                v |= ~0xFFFFFF;
-            }
-            sum += v >> 8;
-        }
-        int32_t m = sum / channels;
-        if (m > 32767) {
-            m = 32767;
-        } else if (m < -32768) {
-            m = -32768;
-        }
-        dst[i] = (int16_t)m;
-    }
-    return frames;
 }
 
 /* Waits until local audio may write (paused / TTS preemption are handled here).
@@ -568,7 +467,7 @@ static bool play_track(int idx, uint32_t gen)
                                 dur = (uint32_t)ms;
                             }
                         }
-                        resampler_init(&rs, src_rate);
+                        resampler_init(&rs, src_rate, AUDIO_SAMPLE_RATE);
                         xSemaphoreTake(s_mutex, portMAX_DELAY);
                         s_src_rate = src_rate;
                         s_src_ch = (uint8_t)src_ch;
@@ -584,9 +483,9 @@ static bool play_track(int idx, uint32_t gen)
                 if (frames > 0) {
                     int mono;
                     if (src_bits == 24) {
-                        mono = downmix_24_to_mono(s_dec_buf, frames, src_ch, s_mono_buf);
+                        mono = pcm_downmix24_to_mono(s_dec_buf, frames, src_ch, s_mono_buf);
                     } else {
-                        mono = downmix_to_mono((const int16_t *)s_dec_buf, frames, src_ch, s_mono_buf);
+                        mono = pcm_downmix_to_mono((const int16_t *)s_dec_buf, frames, src_ch, s_mono_buf);
                     }
                     int out_n = resampler_process(&rs, s_mono_buf, mono, s_pcm_buf, PCM_OUT_MAX);
                     if (out_n > 0) {
@@ -1081,156 +980,6 @@ bool music_player_play_song(const char *query)
         return false;
     }
     return music_player_play_index(idx);
-}
-
-/* ------------------------------------------------------------------------- */
-/* STT keyword matching (fast local path)                                    */
-/* ------------------------------------------------------------------------- */
-
-static bool contains_any(const char *text, const char *const *kws, size_t n)
-{
-    for (size_t i = 0; i < n; ++i) {
-        if (strstr(text, kws[i]) != NULL) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool is_generic_song_word(const char *s)
-{
-    static const char *const generic[] = {
-        "", "音乐", "歌", "歌曲", "歌儿", "首歌", "点音乐", "点歌", "一下", "一些", "点", "些",
-        "音乐吧", "歌吧", "歌曲吧", "歌听", "音乐听", "歌曲听", "首", "一首",
-    };
-    for (size_t i = 0; i < sizeof(generic) / sizeof(generic[0]); ++i) {
-        if (strcmp(s, generic[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void trim_song_remainder(char *s)
-{
-    /* Strip leading spaces and common filler/quantifier words. */
-    static const char *const lead[] = {" ", "　", "一下", "一首", "首", "点", "些", "的"};
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (size_t i = 0; i < sizeof(lead) / sizeof(lead[0]); ++i) {
-            size_t len = strlen(lead[i]);
-            if (strncmp(s, lead[i], len) == 0) {
-                memmove(s, s + len, strlen(s + len) + 1);
-                changed = true;
-            }
-        }
-    }
-    /* Strip trailing punctuation and modal particles. */
-    static const char *const tail[] = {"吧", "啊", "呀", "呢", "嘛", "。", "！", "!", "，", ",", "？", "?", " ", "　"};
-    changed = true;
-    while (changed && s[0] != '\0') {
-        changed = false;
-        size_t total = strlen(s);
-        for (size_t i = 0; i < sizeof(tail) / sizeof(tail[0]); ++i) {
-            size_t len = strlen(tail[i]);
-            if (total >= len && strcmp(s + total - len, tail[i]) == 0) {
-                s[total - len] = '\0';
-                changed = true;
-                break;
-            }
-        }
-    }
-}
-
-music_intent_t music_player_parse_stt(const char *text, char *name_out, size_t name_size)
-{
-    if (name_out != NULL && name_size > 0) {
-        name_out[0] = '\0';
-    }
-    if (text == NULL || s_mutex == NULL) {
-        return MUSIC_INTENT_NONE;
-    }
-    xSemaphoreTake(s_mutex, portMAX_DELAY);
-    int count = s_count;
-    xSemaphoreGive(s_mutex);
-    if (count <= 0) {
-        return MUSIC_INTENT_NONE;
-    }
-
-    static const char *const next_kw[] = {
-        "下一首", "下一曲", "下一首歌", "下首歌", "切歌", "换一首", "换首歌", "换一首歌", "下首",
-    };
-    static const char *const prev_kw[] = {
-        "上一首", "上一曲", "上一首歌", "前一首", "前一首歌",
-    };
-    static const char *const stop_kw[] = {
-        "停止播放", "停止音乐", "停止放歌", "关闭音乐", "关掉音乐", "别放了", "不要放了", "退出播放", "别唱了",
-    };
-    static const char *const pause_kw[] = {
-        "暂停", "停一下音乐", "音乐停一下",
-    };
-    static const char *const resume_kw[] = {
-        "继续播放", "继续放", "继续听", "接着放", "接着播", "恢复播放", "重新播放",
-    };
-
-    if (contains_any(text, next_kw, sizeof(next_kw) / sizeof(next_kw[0]))) {
-        return MUSIC_INTENT_NEXT;
-    }
-    if (contains_any(text, prev_kw, sizeof(prev_kw) / sizeof(prev_kw[0]))) {
-        return MUSIC_INTENT_PREV;
-    }
-    if (contains_any(text, stop_kw, sizeof(stop_kw) / sizeof(stop_kw[0]))) {
-        return MUSIC_INTENT_STOP;
-    }
-    if (contains_any(text, pause_kw, sizeof(pause_kw) / sizeof(pause_kw[0]))) {
-        return MUSIC_INTENT_PAUSE;
-    }
-    if (contains_any(text, resume_kw, sizeof(resume_kw) / sizeof(resume_kw[0]))) {
-        return MUSIC_INTENT_RESUME;
-    }
-
-    static const char *const play_kw[] = {
-        "播放一首", "播放首", "播放一下", "播放音乐", "播放歌曲", "播放歌", "播放",
-        "放一首", "放一首歌", "放首歌", "放首", "放音乐", "放点音乐", "放歌曲", "放点歌", "放歌", "放一下",
-        "来一首", "来首歌", "来首", "来点音乐", "来点歌", "来歌",
-        "听一下音乐", "听音乐", "听一首", "听首歌", "听歌", "听",
-        "放",
-    };
-
-    const char *best = NULL;
-    size_t best_len = 0;
-    const char *best_pos = NULL;
-    for (size_t i = 0; i < sizeof(play_kw) / sizeof(play_kw[0]); ++i) {
-        const char *p = strstr(text, play_kw[i]);
-        if (p == NULL) {
-            continue;
-        }
-        if (best_pos == NULL || p < best_pos || (p == best_pos && strlen(play_kw[i]) > best_len)) {
-            best_pos = p;
-            best = play_kw[i];
-            best_len = strlen(play_kw[i]);
-        }
-    }
-    if (best == NULL) {
-        return MUSIC_INTENT_NONE;
-    }
-
-    char rest[MUSIC_TRACK_NAME_MAX * 2];
-    strlcpy(rest, best_pos + best_len, sizeof(rest));
-    trim_song_remainder(rest);
-
-    if (is_generic_song_word(rest)) {
-        return MUSIC_INTENT_PLAY;
-    }
-    int idx = music_player_find(rest);
-    if (idx < 0) {
-        return MUSIC_INTENT_NONE; /* not a known song: let the cloud LLM answer */
-    }
-    if (name_out != NULL && name_size > 0) {
-        strlcpy(name_out, rest, name_size);
-    }
-    return MUSIC_INTENT_PLAY_SONG;
 }
 
 bool music_player_execute_intent(music_intent_t intent, const char *name)

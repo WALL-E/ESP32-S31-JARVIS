@@ -1,8 +1,10 @@
 #include "audio.h"
+#include "app_util.h"
 #include "board_config.h"
+#include "pcm_utils.h"
+#include "vad.h"
 #include "wake_word.h"
 
-#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,6 +31,9 @@ static const char *TAG = "audio";
 #define ENCODE_OUT_BUF_SIZE     2048
 #define DECODE_OUT_BUF_SIZE     8192
 #define PLAYBACK_MAX_PACKETS    512
+#define DOWNLINK_MAX_PACKET_LEN 4096
+#define VOLUME_MIN              0
+#define VOLUME_MAX              100
 
 typedef enum {
     CAP_OFF = 0,
@@ -93,10 +98,7 @@ static uint32_t s_tx_frames;
 static int s_tx_peak;
 
 /* Simple energy VAD for the uplink path (drives follow-up timeouts). */
-static bool s_vad_speech;
-static uint32_t s_vad_noise_rms = 180;
-static int s_vad_above;
-static int s_vad_below;
+static vad_t s_vad;
 
 /* Playback state */
 static TaskHandle_t s_play_task;
@@ -363,15 +365,6 @@ static esp_err_t init_opus(void)
 /* Capture path                                                              */
 /* ------------------------------------------------------------------------- */
 
-/* 24 kHz -> 16 kHz: every three input samples produce two output samples. */
-static void downsample_24k_to_16k(const int16_t *in, int16_t *out, int out_count)
-{
-    for (int i = 0, k = 0; i < out_count / 2; ++i, k += 3) {
-        out[2 * i] = in[k];
-        out[2 * i + 1] = (int16_t)(((int32_t)in[k + 1] + (int32_t)in[k + 2]) / 2);
-    }
-}
-
 static void encode_and_send(const int16_t *pcm, int samples)
 {
     if (samples != s_enc_frame_samples) {
@@ -401,49 +394,6 @@ static void encode_and_send(const int16_t *pcm, int samples)
     }
 }
 
-static void vad_reset(void)
-{
-    s_vad_speech = false;
-    s_vad_noise_rms = 180;
-    s_vad_above = 0;
-    s_vad_below = 0;
-}
-
-static void vad_process(const int16_t *pcm, int samples)
-{
-    uint64_t sum = 0;
-    for (int i = 0; i < samples; ++i) {
-        int32_t v = pcm[i];
-        sum += (uint32_t)(v * v);
-    }
-    uint32_t rms = (uint32_t)sqrtf((float)sum / (float)samples);
-    uint32_t threshold = s_vad_noise_rms * 4;
-    if (threshold < 600) {
-        threshold = 600;
-    }
-
-    if (rms > threshold) {
-        if (s_vad_above < 100) {
-            s_vad_above++;
-        }
-        s_vad_below = 0;
-        if (!s_vad_speech && s_vad_above >= 2) {
-            s_vad_speech = true;
-        }
-    } else {
-        if (s_vad_below < 100) {
-            s_vad_below++;
-        }
-        s_vad_above = 0;
-        if (s_vad_speech && s_vad_below >= 14) { /* ~420 ms below threshold ends speech */
-            s_vad_speech = false;
-        }
-        if (!s_vad_speech) {
-            s_vad_noise_rms = (s_vad_noise_rms * 15 + rms) >> 4;
-        }
-    }
-}
-
 /* Reads 30 ms @ 24 kHz from the microphone and decimates it to 16 kHz. */
 static bool capture_chunk_16k(void)
 {
@@ -465,7 +415,7 @@ static bool capture_chunk_16k(void)
         vTaskDelay(pdMS_TO_TICKS(20));
         return false;
     }
-    downsample_24k_to_16k(s_cap_24k, s_cap_16k_chunk, CAPTURE_CHUNK_16K);
+    pcm_downsample_24k_to_16k(s_cap_24k, s_cap_16k_chunk, CAPTURE_CHUNK_16K);
     return true;
 }
 
@@ -506,9 +456,9 @@ static void capture_task(void *arg)
                 uplink = true;
                 s_tx_frames = 0;
                 s_tx_peak = 0;
-                vad_reset();
+                vad_reset(&s_vad);
             }
-            vad_process(s_cap_16k_chunk, CAPTURE_CHUNK_16K);
+            vad_process(&s_vad, s_cap_16k_chunk, CAPTURE_CHUNK_16K);
 
             memcpy(s_cap_16k_acc + acc, s_cap_16k_chunk, CAPTURE_CHUNK_16K * sizeof(int16_t));
             acc += CAPTURE_CHUNK_16K;
@@ -530,7 +480,7 @@ static void capture_task(void *arg)
             ESP_LOGI(TAG, "Uplink stopped: %u frames sent, PCM peak %d%s", (unsigned)s_tx_frames, s_tx_peak,
                      (s_tx_frames == 0 || s_tx_peak < 50) ? " (microphone looks silent)" : "");
         }
-        s_vad_speech = false;
+        s_vad.speech = false;
         xSemaphoreGive(s_capture_done);
     }
 }
@@ -588,7 +538,7 @@ bool audio_wake_word_available(void)
 
 bool audio_vad_speech_active(void)
 {
-    return s_vad_speech;
+    return s_vad.speech;
 }
 
 esp_err_t audio_start_listening(audio_uplink_cb_t cb)
@@ -608,7 +558,7 @@ esp_err_t audio_start_listening(audio_uplink_cb_t cb)
     s_state = AUDIO_STATE_LISTENING;
     s_tx_frames = 0;
     s_tx_peak = 0;
-    vad_reset();
+    vad_reset(&s_vad);
     s_cap_mode = CAP_UPLINK;
     xSemaphoreGive(s_lock);
     xTaskNotifyGive(s_capture_task);
@@ -652,6 +602,17 @@ static void free_play_queue_locked(void)
     s_play_count = 0;
 }
 
+/* Switches the shared speaker path to cloud TTS (preempts local music).
+ * Must be called with s_lock held. */
+static void begin_tts_output_locked(void)
+{
+    s_local_active = false;
+    s_tts_active = true;
+    s_output_on = true;
+    apply_codec_state_locked();
+    s_state = AUDIO_STATE_SPEAKING;
+}
+
 void audio_playback_begin(void)
 {
     if (s_codec_dev == nullptr) {
@@ -663,21 +624,16 @@ void audio_playback_begin(void)
     s_play_ended = false;
     s_play_drained = false;
     s_play_busy = false;
-    /* Cloud TTS always preempts local music playback. */
-    s_local_active = false;
-    s_tts_active = true;
-    s_output_on = true;
-    apply_codec_state_locked();
+    begin_tts_output_locked();
     if (s_decoder != nullptr) {
         esp_opus_dec_reset(s_decoder);
     }
-    s_state = AUDIO_STATE_SPEAKING;
     xSemaphoreGive(s_lock);
 }
 
 bool audio_playback_push(const uint8_t *opus, size_t len)
 {
-    if (opus == nullptr || len == 0 || len > 4096) {
+    if (opus == nullptr || len == 0 || len > DOWNLINK_MAX_PACKET_LEN) {
         return false;
     }
     play_packet_t *pkt = heap_caps_malloc(sizeof(play_packet_t) + len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -699,11 +655,7 @@ bool audio_playback_push(const uint8_t *opus, size_t len)
         /* Audio arrived without a preceding tts start; begin playback on the fly. */
         s_play_ended = false;
         s_play_drained = false;
-        s_local_active = false;
-        s_tts_active = true;
-        s_output_on = true;
-        apply_codec_state_locked();
-        s_state = AUDIO_STATE_SPEAKING;
+        begin_tts_output_locked();
     }
     if (s_play_count < PLAYBACK_MAX_PACKETS) {
         if (s_play_tail != nullptr) {
@@ -843,12 +795,7 @@ void audio_music_end(void)
 
 void audio_set_volume(int volume)
 {
-    if (volume < 0) {
-        volume = 0;
-    }
-    if (volume > 100) {
-        volume = 100;
-    }
+    volume = clamp_int(volume, VOLUME_MIN, VOLUME_MAX);
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_volume = volume;
     if (s_codec_open && s_codec_dev != nullptr) {

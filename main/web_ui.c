@@ -15,24 +15,43 @@
 
 static const char *TAG = "web_ui";
 
+#define WEB_UI_MAX_HANDLERS 14
+#define WEB_UI_STACK_SIZE 10240
+#define WEB_SCAN_MAX_RESULTS 40
+#define WEB_BODY_MAX 1024
+#define WEB_MUSIC_BODY_MAX 256
+#define WEB_SSID_MAX 33
+
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char index_html_end[] asm("_binary_index_html_end");
 
 static bool s_config_mode;
 static httpd_handle_t s_server;
 
-static esp_err_t send_json(httpd_req_t *req, cJSON *root)
+/* ------------------------------------------------------------------------- */
+/* HTTP response helpers                                                     */
+/* ------------------------------------------------------------------------- */
+
+static esp_err_t send_json_root(httpd_req_t *req, const char *status, cJSON *root)
 {
     char *text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (text == nullptr) {
         return httpd_resp_send_500(req);
     }
+    if (status != NULL) {
+        httpd_resp_set_status(req, status);
+    }
     httpd_resp_set_type(req, "application/json; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t err = httpd_resp_sendstr(req, text);
     cJSON_free(text);
     return err;
+}
+
+static esp_err_t send_json(httpd_req_t *req, cJSON *root)
+{
+    return send_json_root(req, NULL, root);
 }
 
 static esp_err_t send_error(httpd_req_t *req, const char *status, const char *message)
@@ -40,18 +59,58 @@ static esp_err_t send_error(httpd_req_t *req, const char *status, const char *me
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", false);
     cJSON_AddStringToObject(root, "error", message);
-    char *text = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (text == nullptr) {
-        return httpd_resp_send_500(req);
-    }
-    httpd_resp_set_status(req, status);
-    httpd_resp_set_type(req, "application/json; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    esp_err_t err = httpd_resp_sendstr(req, text);
-    cJSON_free(text);
-    return err;
+    return send_json_root(req, status, root);
 }
+
+static esp_err_t send_ok_message(httpd_req_t *req, const char *message)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddStringToObject(root, "message", message);
+    return send_json(req, root);
+}
+
+static int read_body(httpd_req_t *req, char *buf, size_t buf_size)
+{
+    if (req->content_len <= 0 || req->content_len >= buf_size) {
+        return -1;
+    }
+    size_t received = 0;
+    const size_t total = req->content_len;
+    while (received < total) {
+        int n = httpd_req_recv(req, buf + received, total - received);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (n <= 0) {
+            return -1;
+        }
+        received += (size_t)n;
+    }
+    buf[received] = '\0';
+    return (int)received;
+}
+
+/* Reads and parses a JSON body; on failure sends the error response and
+ * returns its esp_err_t, otherwise stores the parsed object in *out (caller
+ * owns it). */
+static esp_err_t read_json_body(httpd_req_t *req, char *buf, size_t buf_size, cJSON **out)
+{
+    *out = NULL;
+    if (read_body(req, buf, buf_size) < 0) {
+        return send_error(req, "400 Bad Request", "请求内容无效或过大");
+    }
+    cJSON *root = cJSON_Parse(buf);
+    if (root == NULL) {
+        return send_error(req, "400 Bad Request", "请求不是有效的 JSON");
+    }
+    *out = root;
+    return ESP_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Static page / device status                                               */
+/* ------------------------------------------------------------------------- */
 
 static esp_err_t index_get_handler(httpd_req_t *req)
 {
@@ -92,11 +151,54 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     return send_json(req, root);
 }
 
+/* ------------------------------------------------------------------------- */
+/* Wi-Fi scan                                                                */
+/* ------------------------------------------------------------------------- */
+
 typedef struct {
-    char ssid[33];
+    char ssid[WEB_SSID_MAX];
     int8_t rssi;
     bool secure;
 } scan_item_t;
+
+static void add_scan_ap(scan_item_t *items, int *item_count, const wifi_ap_record_t *rec)
+{
+    const char *ssid = (const char *)rec->ssid;
+    if (ssid[0] == '\0') {
+        return;
+    }
+    for (int j = 0; j < *item_count; ++j) {
+        if (strcmp(items[j].ssid, ssid) == 0) {
+            if (rec->rssi > items[j].rssi) {
+                items[j].rssi = rec->rssi;
+                items[j].secure = rec->authmode != WIFI_AUTH_OPEN;
+            }
+            return;
+        }
+    }
+    if (*item_count >= WEB_SCAN_MAX_RESULTS) {
+        return;
+    }
+    scan_item_t *item = &items[*item_count];
+    strlcpy(item->ssid, ssid, sizeof(item->ssid));
+    item->rssi = rec->rssi;
+    item->secure = rec->authmode != WIFI_AUTH_OPEN;
+    (*item_count)++;
+}
+
+/* Sort strongest first (insertion sort; at most WEB_SCAN_MAX_RESULTS entries). */
+static void sort_scan_items(scan_item_t *items, int item_count)
+{
+    for (int i = 1; i < item_count; ++i) {
+        scan_item_t key = items[i];
+        int j = i - 1;
+        while (j >= 0 && items[j].rssi < key.rssi) {
+            items[j + 1] = items[j];
+            j--;
+        }
+        items[j + 1] = key;
+    }
+}
 
 static esp_err_t scan_get_handler(httpd_req_t *req)
 {
@@ -120,11 +222,11 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
 
     uint16_t count = 0;
     esp_wifi_scan_get_ap_num(&count);
-    if (count > 40) {
-        count = 40;
+    if (count > WEB_SCAN_MAX_RESULTS) {
+        count = WEB_SCAN_MAX_RESULTS;
     }
     wifi_ap_record_t *records = calloc(count > 0 ? count : 1, sizeof(wifi_ap_record_t));
-    scan_item_t *items = calloc(40, sizeof(scan_item_t));
+    scan_item_t *items = calloc(WEB_SCAN_MAX_RESULTS, sizeof(scan_item_t));
     int item_count = 0;
 
     if (records != NULL && items != NULL) {
@@ -133,43 +235,9 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
             esp_wifi_scan_get_ap_records(&got, records);
         }
         for (int i = 0; i < got; ++i) {
-            const char *ssid = (const char *)records[i].ssid;
-            if (ssid[0] == '\0') {
-                continue;
-            }
-            int found = -1;
-            for (int j = 0; j < item_count; ++j) {
-                if (strcmp(items[j].ssid, ssid) == 0) {
-                    found = j;
-                    break;
-                }
-            }
-            if (found >= 0) {
-                if (records[i].rssi > items[found].rssi) {
-                    items[found].rssi = records[i].rssi;
-                    items[found].secure = records[i].authmode != WIFI_AUTH_OPEN;
-                }
-                continue;
-            }
-            if (item_count >= 40) {
-                continue;
-            }
-            strlcpy(items[item_count].ssid, ssid, sizeof(items[item_count].ssid));
-            items[item_count].rssi = records[i].rssi;
-            items[item_count].secure = records[i].authmode != WIFI_AUTH_OPEN;
-            item_count++;
+            add_scan_ap(items, &item_count, &records[i]);
         }
-    }
-
-    /* Sort strongest first (insertion sort; at most 40 entries). */
-    for (int i = 1; i < item_count; ++i) {
-        scan_item_t key = items[i];
-        int j = i - 1;
-        while (j >= 0 && items[j].rssi < key.rssi) {
-            items[j + 1] = items[j];
-            j--;
-        }
-        items[j + 1] = key;
+        sort_scan_items(items, item_count);
     }
 
     cJSON *root = cJSON_CreateObject();
@@ -187,36 +255,41 @@ static esp_err_t scan_get_handler(httpd_req_t *req)
     return send_json(req, root);
 }
 
-static int read_body(httpd_req_t *req, char *buf, size_t buf_size)
+/* ------------------------------------------------------------------------- */
+/* Wi-Fi configuration                                                       */
+/* ------------------------------------------------------------------------- */
+
+/* Returns NULL when credentials are valid, otherwise a user-facing reason. */
+static const char *validate_wifi_credentials(const char *ssid, const char *password)
 {
-    if (req->content_len <= 0 || req->content_len >= buf_size) {
-        return -1;
+    size_t ssid_len = strlen(ssid);
+    size_t pass_len = strlen(password);
+    if (ssid_len == 0 || ssid_len > 32) {
+        return "WiFi 名称长度必须为 1-32 个字符";
     }
-    size_t received = 0;
-    const size_t total = req->content_len;
-    while (received < total) {
-        int n = httpd_req_recv(req, buf + received, total - received);
-        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
-            continue;
-        }
-        if (n <= 0) {
-            return -1;
-        }
-        received += (size_t)n;
+    if (pass_len > 64 || (pass_len > 0 && pass_len < 8)) {
+        return "WiFi 密码应为 8-64 位（开放网络请留空）";
     }
-    buf[received] = '\0';
-    return (int)received;
+    if (pass_len == 64) {
+        /* 64-char PSKs must be hexadecimal. */
+        for (size_t i = 0; i < pass_len; ++i) {
+            char c = password[i];
+            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex) {
+                return "64 位 WiFi 密码必须为十六进制";
+            }
+        }
+    }
+    return NULL;
 }
 
 static esp_err_t wifi_post_handler(httpd_req_t *req)
 {
-    char body[1024];
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return send_error(req, "400 Bad Request", "请求内容无效或过大");
-    }
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL) {
-        return send_error(req, "400 Bad Request", "请求不是有效的 JSON");
+    char body[WEB_BODY_MAX];
+    cJSON *root = NULL;
+    esp_err_t err = read_json_body(req, body, sizeof(body), &root);
+    if (err != ESP_OK) {
+        return err;
     }
     cJSON *ssid_item = cJSON_GetObjectItem(root, "ssid");
     cJSON *pass_item = cJSON_GetObjectItem(root, "password");
@@ -225,51 +298,30 @@ static esp_err_t wifi_post_handler(httpd_req_t *req)
         return send_error(req, "400 Bad Request", "缺少 WiFi 名称或密码字段");
     }
 
-    const char *ssid = ssid_item->valuestring;
-    const char *password = pass_item->valuestring;
-    size_t ssid_len = strlen(ssid);
-    size_t pass_len = strlen(password);
-    const char *problem = NULL;
-    if (ssid_len == 0 || ssid_len > 32) {
-        problem = "WiFi 名称长度必须为 1-32 个字符";
-    } else if (pass_len > 64 || (pass_len > 0 && pass_len < 8)) {
-        problem = "WiFi 密码应为 8-64 位（开放网络请留空）";
-    } else if (pass_len == 64) {
-        /* 64-char PSKs must be hexadecimal. */
-        for (size_t i = 0; i < pass_len; ++i) {
-            char c = password[i];
-            bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!hex) {
-                problem = "64 位 WiFi 密码必须为十六进制";
-                break;
-            }
-        }
-    }
+    const char *problem = validate_wifi_credentials(ssid_item->valuestring, pass_item->valuestring);
     if (problem != NULL) {
         cJSON_Delete(root);
         return send_error(req, "400 Bad Request", problem);
     }
 
-    esp_err_t err = wifi_portal_save_and_restart(ssid, password);
+    err = wifi_portal_save_and_restart(ssid_item->valuestring, pass_item->valuestring);
     cJSON_Delete(root);
     if (err != ESP_OK) {
         return send_error(req, "500 Internal Server Error", "保存 WiFi 配置失败，请重试");
     }
-    cJSON *resp = cJSON_CreateObject();
-    cJSON_AddBoolToObject(resp, "ok", true);
-    cJSON_AddStringToObject(resp, "message", "WiFi 已保存，设备正在重启并连接");
-    return send_json(req, resp);
+    return send_ok_message(req, "WiFi 已保存，设备正在重启并连接");
 }
 
 static esp_err_t forget_post_handler(httpd_req_t *req)
 {
-    cJSON *resp = cJSON_CreateObject();
-    cJSON_AddBoolToObject(resp, "ok", true);
-    cJSON_AddStringToObject(resp, "message", "正在清除 WiFi 配置并进入配网模式");
-    esp_err_t err = send_json(req, resp);
+    esp_err_t err = send_ok_message(req, "正在清除 WiFi 配置并进入配网模式");
     wifi_portal_forget_and_restart();
     return err;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Music API                                                                 */
+/* ------------------------------------------------------------------------- */
 
 static const char *music_state_text(music_state_t st)
 {
@@ -299,43 +351,56 @@ static esp_err_t music_status_get_handler(httpd_req_t *req)
     return send_json(req, root);
 }
 
+typedef struct {
+    const char *name;
+    bool (*run)(void);
+} music_action_t;
+
+static const music_action_t s_music_actions[] = {
+    {"play", music_player_play},
+    {"pause", music_player_pause},
+    {"resume", music_player_resume},
+    {"stop", music_player_stop},
+    {"next", music_player_next},
+    {"prev", music_player_prev},
+    {"toggle", music_player_toggle},
+};
+
+static const music_action_t *find_music_action(const char *action)
+{
+    for (size_t i = 0; i < sizeof(s_music_actions) / sizeof(s_music_actions[0]); ++i) {
+        if (strcmp(s_music_actions[i].name, action) == 0) {
+            return &s_music_actions[i];
+        }
+    }
+    return NULL;
+}
+
 static esp_err_t music_control_post_handler(httpd_req_t *req)
 {
-    char body[256];
-    if (read_body(req, body, sizeof(body)) < 0) {
-        return send_error(req, "400 Bad Request", "请求内容无效或过大");
-    }
-    cJSON *root = cJSON_Parse(body);
-    if (root == NULL) {
-        return send_error(req, "400 Bad Request", "请求不是有效的 JSON");
+    char body[WEB_MUSIC_BODY_MAX];
+    cJSON *root = NULL;
+    esp_err_t err = read_json_body(req, body, sizeof(body), &root);
+    if (err != ESP_OK) {
+        return err;
     }
     cJSON *act = cJSON_GetObjectItem(root, "action");
     if (!cJSON_IsString(act)) {
         cJSON_Delete(root);
         return send_error(req, "400 Bad Request", "缺少 action 字段");
     }
-    const char *action = act->valuestring;
+
     bool ok = false;
-    if (strcmp(action, "play") == 0) {
-        ok = music_player_play();
-    } else if (strcmp(action, "pause") == 0) {
-        ok = music_player_pause();
-    } else if (strcmp(action, "resume") == 0) {
-        ok = music_player_resume();
-    } else if (strcmp(action, "stop") == 0) {
-        ok = music_player_stop();
-    } else if (strcmp(action, "next") == 0) {
-        ok = music_player_next();
-    } else if (strcmp(action, "prev") == 0) {
-        ok = music_player_prev();
-    } else if (strcmp(action, "toggle") == 0) {
-        ok = music_player_toggle();
-    } else if (strcmp(action, "play_index") == 0) {
+    if (strcmp(act->valuestring, "play_index") == 0) {
         cJSON *idx = cJSON_GetObjectItem(root, "index");
         ok = cJSON_IsNumber(idx) && music_player_play_index(idx->valueint);
     } else {
-        cJSON_Delete(root);
-        return send_error(req, "400 Bad Request", "不支持的 action");
+        const music_action_t *action = find_music_action(act->valuestring);
+        if (action == NULL) {
+            cJSON_Delete(root);
+            return send_error(req, "400 Bad Request", "不支持的 action");
+        }
+        ok = action->run();
     }
     cJSON_Delete(root);
     if (!ok) {
@@ -343,6 +408,10 @@ static esp_err_t music_control_post_handler(httpd_req_t *req)
     }
     return music_status_get_handler(req);
 }
+
+/* ------------------------------------------------------------------------- */
+/* Fallback / server lifecycle                                               */
+/* ------------------------------------------------------------------------- */
 
 static esp_err_t fallback_get_handler(httpd_req_t *req)
 {
@@ -367,8 +436,8 @@ void web_ui_start(void)
     s_config_mode = wifi_portal_is_config_mode();
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 14;
-    config.stack_size = 10240;
+    config.max_uri_handlers = WEB_UI_MAX_HANDLERS;
+    config.stack_size = WEB_UI_STACK_SIZE;
     config.lru_purge_enable = true;
     config.uri_match_fn = httpd_uri_match_wildcard;
 

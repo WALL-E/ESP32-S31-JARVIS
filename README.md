@@ -47,17 +47,23 @@ tools/
   gen_prompt_header.py    将 Ogg/Opus 提示音转换为 C 头文件（生成 prompt_sound.h）
 main/
   main.c                  app_main：NVS、LED、NetIF、音频、配网/助手启动
+  app_util.h              无依赖公共工具（ARRAY_LEN、clamp_int、str_contains_any）
   board_config.h          板级引脚与音频常量
   wifi_portal.[ch]        WiFi STA/APSTA、Captive DNS、NVS 凭据、复位重启
   web_ui.[ch]             HTTP 服务器与 API（内嵌 index.html）
   web/index.html          配网页面 + 状态面板（单文件 HTML/CSS/JS）
-  audio.[ch]              ES8311 + I2S + Opus 编解码、唤醒词采集/上行采集/播放任务、能量 VAD
+  audio.[ch]              ES8311 + I2S + Opus 编解码、唤醒词采集/上行采集/播放任务
+  vad.[ch]                能量 VAD 纯逻辑（噪声估计、起止判定，无硬件依赖）
+  pcm_utils.[ch]          重采样、16/24-bit 下混单声道、24k→16k 抽取等纯 PCM 工具
   usb_storage.[ch]        USB Host / MSC 驱动、FAT32 U 盘挂载（/usb）与热插拔事件
-  music_player.[ch]       U 盘曲库扫描、MP3/WAV/FLAC 解码 + 重采样播放、播放控制、STT 关键词解析
-  mcp_server.[ch]         设备端 MCP server（JSON-RPC 2.0，音乐/音量工具）
-  wake_word.[ch]          esp-sr WakeNet9 唤醒词封装（模型加载、按帧检测）
+  music_player.[ch]       U 盘曲库扫描、MP3/WAV/FLAC 解码 + 重采样播放与播放控制
+  music_intent.[ch]       语音文本 → 音乐意图（播放/暂停/切歌/歌名匹配，纯逻辑可单测）
+  local_cmd.[ch]          本地命令统一解析与执行（音乐命令 + 音量命令，不经云端）
+  mcp_server.[ch]         设备端 MCP server（JSON-RPC 2.0，表驱动的音乐/音量工具）
+  wake_word.[ch]          esp-sr WakeNet10 唤醒词封装（模型加载、按帧检测）
   prompt_sound.h          唤醒提示音“我在”（24 kHz / 60 ms Opus 帧，自动生成）
-  assistant.[ch]          小智 OTA/激活、WebSocket 协议、唤醒/连续对话状态机、按键任务
+  ota_client.[ch]         小智 OTA 配置获取、激活轮询（独立的 HTTP/JSON 客户端）
+  assistant.[ch]          小智 WebSocket 协议、唤醒/连续对话状态机、事件队列、按键任务
   status_led.[ch]         WS2812 状态灯模式
   Kconfig.projbuild       OTA URL、输出音量、连续对话超时等可配置项
 ```

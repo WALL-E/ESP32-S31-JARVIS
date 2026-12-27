@@ -362,6 +362,21 @@ input:disabled{opacity:.55}
       </div>
     </section>
 
+    <section class="card convo" id="musicCard">
+      <div class="section-label" style="margin-bottom:8px"><span>U 盘音乐</span><span id="musicUsbFlag" style="letter-spacing:0;text-transform:none;font-weight:500">未挂载</span></div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+        <div style="min-width:0;flex:1">
+          <div id="musicName" style="font-size:15px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">未在播放</div>
+          <div id="musicSub" style="font-size:12px;opacity:.72;margin-top:3px">把 FAT32 格式的 U 盘插入 USB Host 接口，说“Jarvis，播放音乐”</div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn plain" id="musicPrev" type="button">上一首</button>
+          <button class="btn plain" id="musicToggle" type="button">播放</button>
+          <button class="btn plain" id="musicNext" type="button">下一首</button>
+        </div>
+      </div>
+    </section>
+
     <div class="grid">
       <div class="card tile">
         <div class="k">WiFi 网络</div>
@@ -394,7 +409,7 @@ input:disabled{opacity:.55}
 
     <div class="hint">
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/></svg>
-      <div><b>使用方法：</b>待命时直接说“<b>Jarvis</b>”唤醒，听到“我在”后直接说话；也可以短按 <span class="kbd">BOOT</span> 开始聆听，再短按一次结束并发送。AI 回答时短按 <span class="kbd">BOOT</span> 可以打断并重新说话；回答结束后会自动继续聆听（连续对话，静默超时后回到唤醒待命）。长按 <span class="kbd">BOOT</span> 约 10 秒进入配网模式。</div>
+      <div><b>使用方法：</b>待命时直接说“<b>Jarvis</b>”唤醒，听到“我在”后直接说话；也可以短按 <span class="kbd">BOOT</span> 开始聆听，再短按一次结束并发送。AI 回答时短按 <span class="kbd">BOOT</span> 可以打断并重新说话；回答结束后会自动继续聆听（连续对话，静默超时后回到唤醒待命）。插入 FAT32 U 盘后可说“播放音乐 / 下一首 / 暂停播放 / 大点声”，或让小智播放指定歌名。长按 <span class="kbd">BOOT</span> 约 10 秒进入配网模式。</div>
     </div>
   </main>
 
@@ -433,7 +448,8 @@ input:disabled{opacity:.55}
   var $ = function(id){ return document.getElementById(id); };
   var state = {
     mode: null, selected: null, networks: [], scanning: false, manual: false,
-    status: null, lastActivation: null, pollTimer: null, failCount: 0, busy: false, lastErrorShown: null
+    status: null, lastActivation: null, pollTimer: null, failCount: 0, busy: false, lastErrorShown: null,
+    music: null
   };
 
   var STATE_META = {
@@ -532,6 +548,62 @@ input:disabled{opacity:.55}
     $("heapText").textContent = s.free_heap ? "heap " + Math.round(s.free_heap / 1024) + " KB · min " + Math.round(s.min_free_heap / 1024) + " KB" : "--";
   }
 
+  function fmtMs(ms){
+    ms = Math.max(0, ms || 0);
+    var s = Math.floor(ms / 1000);
+    var m = Math.floor(s / 60);
+    s = s % 60;
+    return m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  function applyMusic(m){
+    if (!m || !m.ok) return;
+    state.music = m;
+    var mounted = !!m.mounted;
+    var tracks = m.track_count || 0;
+    $("musicUsbFlag").textContent = mounted ? ("U 盘已挂载 · " + tracks + " 首") : "未挂载";
+    $("musicUsbFlag").style.color = mounted ? "#7ff0cf" : "";
+    var hasTrack = m.current_index >= 0 && m.current_name;
+    if (hasTrack) {
+      var label = m.current_name;
+      if (m.state === "paused") label += "（已暂停）";
+      $("musicName").textContent = label;
+      var sub = fmtMs(m.position_ms) + " / " + (m.duration_ms ? fmtMs(m.duration_ms) : "--:--");
+      if (m.source_rate) sub += " · " + (Math.round(m.source_rate / 100) / 10) + " kHz";
+      sub += " · 音量 " + m.volume;
+      $("musicSub").textContent = sub;
+    } else if (mounted) {
+      $("musicName").textContent = "未在播放";
+      $("musicSub").textContent = tracks > 0 ? ("共 " + tracks + " 首，点击“播放”或用语音说“播放音乐”") : "U 盘里没有 MP3/WAV/FLAC 音乐文件";
+    } else {
+      $("musicName").textContent = "未在播放";
+      $("musicSub").textContent = "把 FAT32 格式的 U 盘插入 USB Host 接口，说“Jarvis，播放音乐”";
+    }
+    $("musicToggle").textContent = m.state === "playing" ? "暂停" : "播放";
+    var disabled = !mounted || tracks === 0;
+    $("musicPrev").disabled = disabled;
+    $("musicNext").disabled = disabled;
+    $("musicToggle").disabled = disabled;
+  }
+
+  function fetchMusic(){
+    fetch("/api/music", {cache:"no-store"})
+      .then(function(r){ return r.json(); })
+      .then(applyMusic)
+      .catch(function(){});
+  }
+
+  function musicControl(action){
+    fetch("/api/music/control", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({action: action})
+    })
+      .then(function(r){ return r.json().then(function(j){ return {ok: r.ok, body: j}; }); })
+      .then(function(res){ if (res.body && res.body.ok) applyMusic(res.body); else fetchMusic(); })
+      .catch(function(){});
+  }
+
   function signalText(rssi){
     if (rssi >= -55) return "极佳";
     if (rssi >= -67) return "良好";
@@ -549,6 +621,7 @@ input:disabled{opacity:.55}
         state.failCount = 0;
         applyStatus(s);
         if (!s.ok) setBadge("设备忙碌", true);
+        if (s.mode !== "config") fetchMusic();
       })
       .catch(function(){
         clearTimeout(timer);
@@ -740,6 +813,9 @@ input:disabled{opacity:.55}
     $("ssidHint").textContent = "手动输入";
     renderNetworks();
   });
+  $("musicPrev").addEventListener("click", function(){ musicControl("prev"); });
+  $("musicNext").addEventListener("click", function(){ musicControl("next"); });
+  $("musicToggle").addEventListener("click", function(){ musicControl("toggle"); });
   $("forgetBtn").addEventListener("click", openForgetModal);
   $("forgetCancel").addEventListener("click", closeForgetModal);
   $("forgetConfirm").addEventListener("click", confirmForget);

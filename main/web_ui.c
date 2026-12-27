@@ -1,5 +1,6 @@
 #include "web_ui.h"
 #include "assistant.h"
+#include "music_player.h"
 #include "wifi_portal.h"
 
 #include <stdlib.h>
@@ -270,6 +271,79 @@ static esp_err_t forget_post_handler(httpd_req_t *req)
     return err;
 }
 
+static const char *music_state_text(music_state_t st)
+{
+    switch (st) {
+    case MUSIC_STATE_PLAYING: return "playing";
+    case MUSIC_STATE_PAUSED: return "paused";
+    default: return "idle";
+    }
+}
+
+static esp_err_t music_status_get_handler(httpd_req_t *req)
+{
+    music_status_t ms;
+    music_player_get_status(&ms);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddBoolToObject(root, "mounted", ms.mounted);
+    cJSON_AddNumberToObject(root, "track_count", ms.track_count);
+    cJSON_AddNumberToObject(root, "current_index", ms.current_index);
+    cJSON_AddStringToObject(root, "current_name", ms.current_name);
+    cJSON_AddStringToObject(root, "state", music_state_text(ms.state));
+    cJSON_AddBoolToObject(root, "paused_by_voice", ms.paused_by_voice);
+    cJSON_AddNumberToObject(root, "position_ms", ms.position_ms);
+    cJSON_AddNumberToObject(root, "duration_ms", ms.duration_ms);
+    cJSON_AddNumberToObject(root, "source_rate", ms.source_rate);
+    cJSON_AddNumberToObject(root, "volume", ms.volume);
+    return send_json(req, root);
+}
+
+static esp_err_t music_control_post_handler(httpd_req_t *req)
+{
+    char body[256];
+    if (read_body(req, body, sizeof(body)) < 0) {
+        return send_error(req, "400 Bad Request", "请求内容无效或过大");
+    }
+    cJSON *root = cJSON_Parse(body);
+    if (root == NULL) {
+        return send_error(req, "400 Bad Request", "请求不是有效的 JSON");
+    }
+    cJSON *act = cJSON_GetObjectItem(root, "action");
+    if (!cJSON_IsString(act)) {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "缺少 action 字段");
+    }
+    const char *action = act->valuestring;
+    bool ok = false;
+    if (strcmp(action, "play") == 0) {
+        ok = music_player_play();
+    } else if (strcmp(action, "pause") == 0) {
+        ok = music_player_pause();
+    } else if (strcmp(action, "resume") == 0) {
+        ok = music_player_resume();
+    } else if (strcmp(action, "stop") == 0) {
+        ok = music_player_stop();
+    } else if (strcmp(action, "next") == 0) {
+        ok = music_player_next();
+    } else if (strcmp(action, "prev") == 0) {
+        ok = music_player_prev();
+    } else if (strcmp(action, "toggle") == 0) {
+        ok = music_player_toggle();
+    } else if (strcmp(action, "play_index") == 0) {
+        cJSON *idx = cJSON_GetObjectItem(root, "index");
+        ok = cJSON_IsNumber(idx) && music_player_play_index(idx->valueint);
+    } else {
+        cJSON_Delete(root);
+        return send_error(req, "400 Bad Request", "不支持的 action");
+    }
+    cJSON_Delete(root);
+    if (!ok) {
+        return send_error(req, "409 Conflict", "操作未执行：U 盘未挂载、没有歌曲或当前状态不允许");
+    }
+    return music_status_get_handler(req);
+}
+
 static esp_err_t fallback_get_handler(httpd_req_t *req)
 {
     if (s_config_mode) {
@@ -293,7 +367,7 @@ void web_ui_start(void)
     s_config_mode = wifi_portal_is_config_mode();
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 10;
+    config.max_uri_handlers = 14;
     config.stack_size = 10240;
     config.lru_purge_enable = true;
     config.uri_match_fn = httpd_uri_match_wildcard;
@@ -311,6 +385,8 @@ void web_ui_start(void)
         {.uri = "/api/scan", .method = HTTP_GET, .handler = scan_get_handler, .user_ctx = NULL},
         {.uri = "/api/wifi", .method = HTTP_POST, .handler = wifi_post_handler, .user_ctx = NULL},
         {.uri = "/api/wifi/forget", .method = HTTP_POST, .handler = forget_post_handler, .user_ctx = NULL},
+        {.uri = "/api/music", .method = HTTP_GET, .handler = music_status_get_handler, .user_ctx = NULL},
+        {.uri = "/api/music/control", .method = HTTP_POST, .handler = music_control_post_handler, .user_ctx = NULL},
         {.uri = "/*", .method = HTTP_GET, .handler = fallback_get_handler, .user_ctx = NULL},
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {

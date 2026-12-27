@@ -9,6 +9,7 @@ typedef enum {
     AUDIO_STATE_IDLE = 0,
     AUDIO_STATE_LISTENING,
     AUDIO_STATE_SPEAKING,
+    AUDIO_STATE_PLAYING_MUSIC,
 } audio_state_t;
 
 typedef void (*audio_uplink_cb_t)(const uint8_t *opus, size_t len);
@@ -39,6 +40,16 @@ bool audio_playback_push(const uint8_t *opus, size_t len);
 void audio_playback_finish(void);
 bool audio_playback_drained(void);
 void audio_playback_abort(void);
+
+/* Local (U disk music) playback path. Shares the 24 kHz mono speaker output
+ * with cloud TTS; cloud TTS has priority and preempts local audio. */
+bool audio_music_begin(void);
+bool audio_music_write(const int16_t *pcm, size_t samples);
+void audio_music_end(void);
+
+/* Speaker volume 0..100 (persists across codec open/close). */
+void audio_set_volume(int volume);
+int audio_get_volume(void);
 
 /* Stops all codec activity and disables the speaker amplifier. */
 void audio_shutdown(void);

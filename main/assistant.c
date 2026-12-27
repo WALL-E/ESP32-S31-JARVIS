@@ -1,6 +1,8 @@
 #include "assistant.h"
 #include "audio.h"
 #include "board_config.h"
+#include "mcp_server.h"
+#include "music_player.h"
 #include "prompt_sound.h"
 #include "status_led.h"
 #include "wake_word.h"
@@ -48,6 +50,7 @@ static const char *TAG = "assistant";
 
 #define EVENT_BUTTON            1
 #define EVENT_WAKE_WORD         2
+#define EVENT_LOCAL_CMD         3
 
 /* Continuous conversation window after a reply before falling back to wake word. */
 #define FOLLOWUP_TIMEOUT_US     ((int64_t)CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC * 1000000)
@@ -113,6 +116,30 @@ static bool s_listen_auto;
 static int64_t s_listen_since_us;
 static int64_t s_last_voice_us;
 static bool s_listen_heard_speech;
+
+/* Local voice commands matched from the cloud STT transcript (music / volume).
+ * Produced on the WebSocket task, consumed by the supervisor task. */
+typedef enum {
+    LC_NONE = 0,
+    LC_MUSIC_PLAY,
+    LC_MUSIC_PLAY_SONG,
+    LC_MUSIC_PAUSE,
+    LC_MUSIC_RESUME,
+    LC_MUSIC_STOP,
+    LC_MUSIC_NEXT,
+    LC_MUSIC_PREV,
+    LC_VOL_UP,
+    LC_VOL_DOWN,
+    LC_VOL_SET,
+} local_cmd_kind_t;
+
+typedef struct {
+    local_cmd_kind_t kind;
+    int value;
+    char name[MUSIC_TRACK_NAME_MAX];
+} local_cmd_t;
+
+static local_cmd_t s_local_cmd;
 
 /* Machine-readable state name; the web UI maps it to localized titles. */
 static const char *state_to_text(assistant_state_t state)
@@ -390,7 +417,7 @@ static char *build_ota_body(void)
 
     cJSON *protocol = cJSON_AddObjectToObject(root, "protocol");
     cJSON *features = cJSON_AddObjectToObject(protocol, "features");
-    cJSON_AddBoolToObject(features, "mcp", false);
+    cJSON_AddBoolToObject(features, "mcp", true);
     cJSON_AddBoolToObject(features, "mcp_20260728", false);
     cJSON_AddBoolToObject(features, "udp_probe", false);
     cJSON_AddBoolToObject(features, "aec", false);
@@ -583,6 +610,116 @@ static bool ws_send_listen_detect(const char *text)
     return ws_send_text(json);
 }
 
+/* Sends one JSON-RPC payload wrapped in the xiaozhi "mcp" envelope. */
+static bool ws_send_mcp_json(const char *payload)
+{
+    if (s_ws == NULL || !esp_websocket_client_is_connected(s_ws) || payload == NULL) {
+        return false;
+    }
+    size_t cap = strlen(payload) + sizeof(s_session_id) + 96;
+    char *msg = malloc(cap);
+    if (msg == NULL) {
+        return false;
+    }
+    snprintf(msg, cap, "{\"session_id\":\"%s\",\"type\":\"mcp\",\"payload\":%s}",
+             s_session_id, payload);
+    bool ok = ws_send_text(msg);
+    free(msg);
+    return ok;
+}
+
+static bool parse_volume_command(const char *text, local_cmd_kind_t *kind, int *value)
+{
+    static const char *const up[] = {
+        "大点声", "大声点", "声音大一点", "声音大点", "音量调大", "调大音量", "音量增大", "音量大点", "调高音量", "声音调大",
+    };
+    static const char *const down[] = {
+        "小点声", "小声点", "声音小一点", "声音小点", "音量调小", "调小音量", "音量减小", "音量小点", "调低音量", "声音调小",
+    };
+    static const char *const mute[] = {"静音", "关闭声音", "音量最小", "音量调到最小"};
+    static const char *const max[] = {"最大音量", "音量最大", "音量调到最大"};
+
+    for (size_t i = 0; i < sizeof(max) / sizeof(max[0]); ++i) {
+        if (strstr(text, max[i]) != NULL) {
+            *kind = LC_VOL_SET;
+            *value = 100;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < sizeof(mute) / sizeof(mute[0]); ++i) {
+        if (strstr(text, mute[i]) != NULL) {
+            *kind = LC_VOL_SET;
+            *value = 0;
+            return true;
+        }
+    }
+    const char *p = strstr(text, "音量");
+    if (p != NULL) {
+        const char *q = p;
+        while (*q != '\0' && (*q < '0' || *q > '9')) {
+            q++;
+        }
+        if (*q >= '0' && *q <= '9') {
+            int v = atoi(q);
+            if (v >= 0 && v <= 100) {
+                *kind = LC_VOL_SET;
+                *value = v;
+                return true;
+            }
+        }
+    }
+    for (size_t i = 0; i < sizeof(up) / sizeof(up[0]); ++i) {
+        if (strstr(text, up[i]) != NULL) {
+            *kind = LC_VOL_UP;
+            return true;
+        }
+    }
+    for (size_t i = 0; i < sizeof(down) / sizeof(down[0]); ++i) {
+        if (strstr(text, down[i]) != NULL) {
+            *kind = LC_VOL_DOWN;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Matches STT text against local music/volume commands. Returns true when the
+ * turn should be handled locally (cloud LLM reply is aborted). */
+static bool queue_local_command(const char *text)
+{
+    if (text == NULL || s_evt_q == NULL) {
+        return false;
+    }
+    char name[MUSIC_TRACK_NAME_MAX] = {0};
+    music_intent_t mi = music_player_parse_stt(text, name, sizeof(name));
+    local_cmd_kind_t kind = LC_NONE;
+    int value = 0;
+    switch (mi) {
+    case MUSIC_INTENT_PLAY: kind = LC_MUSIC_PLAY; break;
+    case MUSIC_INTENT_PLAY_SONG: kind = LC_MUSIC_PLAY_SONG; break;
+    case MUSIC_INTENT_PAUSE: kind = LC_MUSIC_PAUSE; break;
+    case MUSIC_INTENT_RESUME: kind = LC_MUSIC_RESUME; break;
+    case MUSIC_INTENT_STOP: kind = LC_MUSIC_STOP; break;
+    case MUSIC_INTENT_NEXT: kind = LC_MUSIC_NEXT; break;
+    case MUSIC_INTENT_PREV: kind = LC_MUSIC_PREV; break;
+    default: break;
+    }
+    if (kind == LC_NONE && !parse_volume_command(text, &kind, &value)) {
+        return false;
+    }
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_local_cmd.kind = kind;
+    s_local_cmd.value = value;
+    strlcpy(s_local_cmd.name, name, sizeof(s_local_cmd.name));
+    xSemaphoreGive(s_lock);
+
+    uint8_t ev = EVENT_LOCAL_CMD;
+    xQueueSend(s_evt_q, &ev, 0);
+    ESP_LOGI(TAG, "STT \"%s\" matched local command %d", text, (int)kind);
+    return true;
+}
+
 /* Called from the capture task for every 60 ms Opus frame. */
 static void ws_send_audio_frame(const uint8_t *opus, size_t len)
 {
@@ -738,6 +875,16 @@ static void handle_ws_json(const char *data, size_t len)
             strlcpy(s_st.last_user_text, text->valuestring, sizeof(s_st.last_user_text));
             xSemaphoreGive(s_lock);
             ESP_LOGI(TAG, ">> %s", text->valuestring);
+            queue_local_command(text->valuestring);
+        }
+    } else if (strcmp(type->valuestring, "mcp") == 0) {
+        cJSON *payload = cJSON_GetObjectItem(root, "payload");
+        if (cJSON_IsObject(payload)) {
+            char *resp = mcp_server_handle(payload);
+            if (resp != NULL) {
+                ws_send_mcp_json(resp);
+                cJSON_free(resp);
+            }
         }
     } else if (strcmp(type->valuestring, "llm") == 0) {
         cJSON *emotion = cJSON_GetObjectItem(root, "emotion");
@@ -931,7 +1078,7 @@ static bool ws_connect_and_handshake(char *err, size_t err_size)
 
     char hello[320];
     snprintf(hello, sizeof(hello),
-             "{\"type\":\"hello\",\"version\":%d,\"features\":{\"mcp\":false,\"aec\":false,\"glyph_push\":false},"
+             "{\"type\":\"hello\",\"version\":%d,\"features\":{\"mcp\":true,\"aec\":false,\"glyph_push\":false},"
              "\"transport\":\"websocket\",\"audio_params\":{\"format\":\"opus\",\"sample_rate\":16000,"
              "\"channels\":1,\"frame_duration\":60}}",
              s_ws_protocol_version);
@@ -1023,6 +1170,7 @@ static void wait_prompt_and_release_output(void)
 
 static void start_turn(bool from_wake)
 {
+    music_player_pause_for_voice();
     disarm_wake_word();
     assistant_set_state(ASSISTANT_STATE_CONNECTING, NULL);
     audio_playback_abort();
@@ -1184,6 +1332,59 @@ static void button_task(void *arg)
     }
 }
 
+/* Runs the matched local command on the supervisor task (after the cloud
+ * session has been closed). */
+static void execute_local_command(const local_cmd_t *cmd)
+{
+    bool ok = false;
+    switch (cmd->kind) {
+    case LC_MUSIC_PLAY:
+        ok = music_player_execute_intent(MUSIC_INTENT_PLAY, NULL);
+        break;
+    case LC_MUSIC_PLAY_SONG:
+        ok = music_player_execute_intent(MUSIC_INTENT_PLAY_SONG, cmd->name);
+        break;
+    case LC_MUSIC_PAUSE:
+        ok = music_player_execute_intent(MUSIC_INTENT_PAUSE, NULL);
+        break;
+    case LC_MUSIC_RESUME:
+        ok = music_player_execute_intent(MUSIC_INTENT_RESUME, NULL);
+        break;
+    case LC_MUSIC_STOP:
+        ok = music_player_execute_intent(MUSIC_INTENT_STOP, NULL);
+        break;
+    case LC_MUSIC_NEXT:
+        ok = music_player_execute_intent(MUSIC_INTENT_NEXT, NULL);
+        break;
+    case LC_MUSIC_PREV:
+        ok = music_player_execute_intent(MUSIC_INTENT_PREV, NULL);
+        break;
+    case LC_VOL_UP: {
+        int v = audio_get_volume() + 10;
+        audio_set_volume(v > 100 ? 100 : v);
+        ok = true;
+        break;
+    }
+    case LC_VOL_DOWN: {
+        int v = audio_get_volume() - 10;
+        audio_set_volume(v < 0 ? 0 : v);
+        ok = true;
+        break;
+    }
+    case LC_VOL_SET:
+        audio_set_volume(cmd->value);
+        ok = true;
+        break;
+    default:
+        break;
+    }
+    if (cmd->kind == LC_MUSIC_PLAY_SONG) {
+        ESP_LOGI(TAG, "Local command %d (\"%s\") -> %s", (int)cmd->kind, cmd->name, ok ? "ok" : "failed");
+    } else {
+        ESP_LOGI(TAG, "Local command %d -> %s", (int)cmd->kind, ok ? "ok" : "failed");
+    }
+}
+
 /* ------------------------------------------------------------------------- */
 /* Supervisor task                                                           */
 /* ------------------------------------------------------------------------- */
@@ -1266,7 +1467,28 @@ static void assistant_task(void *arg)
             }
         }
 
+        /* Back in standby: resume music that was paused by a voice turn. */
+        if (state == ASSISTANT_STATE_READY && (s_wake_armed || !audio_wake_word_available()) &&
+            music_player_paused_by_voice()) {
+            music_player_resume_after_voice();
+            ESP_LOGI(TAG, "Resuming U disk music after voice turn");
+        }
+
         if (!got_event) {
+            continue;
+        }
+
+        if (ev == EVENT_LOCAL_CMD) {
+            local_cmd_t cmd;
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            cmd = s_local_cmd;
+            s_local_cmd.kind = LC_NONE;
+            xSemaphoreGive(s_lock);
+            if (cmd.kind != LC_NONE) {
+                ws_send_abort();
+                end_conversation();
+                execute_local_command(&cmd);
+            }
             continue;
         }
 

@@ -8,7 +8,10 @@
 
 #include "assistant.h"
 #include "audio.h"
+#include "mcp_server.h"
+#include "music_player.h"
 #include "status_led.h"
+#include "usb_storage.h"
 #include "wifi_portal.h"
 
 static const char *TAG = "jarvis";
@@ -29,6 +32,12 @@ void app_main(void)
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     ESP_ERROR_CHECK(audio_init());
+
+    /* Local music from a FAT32 U disk in the USB Host port. The player
+     * registers its mount callback before the USB host task starts. */
+    music_player_init();
+    mcp_server_init();
+    usb_storage_init();
 
     ESP_LOGI(TAG, "ESP32-S31 JARVIS voice assistant starting");
     if (!wifi_portal_start()) {

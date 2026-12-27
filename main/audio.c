@@ -61,9 +61,21 @@ static int s_enc_out_buf_size;
 
 /* One lock serializes codec I/O, queue mutation and decoder reset. */
 static SemaphoreHandle_t s_lock;
+/* Serialises speaker writes (cloud TTS vs. local music). Never taken while
+ * holding s_lock; s_lock may be taken briefly underneath it. */
+static SemaphoreHandle_t s_tx_lock;
+/* Number of codec I/O calls currently in flight (protected by s_lock).
+ * Blocking reads/writes run without s_lock so capture and music do not
+ * starve each other; codec close waits for this to drop to zero. */
+static volatile int s_io_active;
 static bool s_codec_open;
 static bool s_input_on;
 static bool s_output_on;
+/* Speaker output ownership: cloud TTS has priority, local U-disk music uses
+ * the same 24 kHz mono path when TTS is idle. */
+static bool s_local_active;
+static bool s_tts_active;
+static int s_volume = CONFIG_JARVIS_OUTPUT_VOLUME;
 
 /* Capture state */
 static volatile int s_cap_mode = CAP_OFF;
@@ -278,8 +290,13 @@ static void apply_codec_state_locked(void)
         }
         s_codec_open = true;
         ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_set_in_gain(s_codec_dev, 30.0f));
-        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_set_out_vol(s_codec_dev, CONFIG_JARVIS_OUTPUT_VOLUME));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_codec_dev_set_out_vol(s_codec_dev, s_volume));
     } else if (!need_open && s_codec_open) {
+        while (s_io_active > 0) {
+            xSemaphoreGive(s_lock);
+            vTaskDelay(pdMS_TO_TICKS(2));
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+        }
         esp_codec_dev_close(s_codec_dev);
         s_codec_open = false;
     }
@@ -432,10 +449,17 @@ static bool capture_chunk_16k(void)
 {
     int ret = ESP_CODEC_DEV_WRONG_STATE;
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (s_codec_open && s_input_on) {
-        ret = esp_codec_dev_read(s_codec_dev, s_cap_24k, sizeof(s_cap_24k));
+    bool can_read = s_codec_open && s_input_on;
+    if (can_read) {
+        s_io_active++;
     }
     xSemaphoreGive(s_lock);
+    if (can_read) {
+        ret = esp_codec_dev_read(s_codec_dev, s_cap_24k, sizeof(s_cap_24k));
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_io_active--;
+        xSemaphoreGive(s_lock);
+    }
     if (ret != ESP_CODEC_DEV_OK) {
         ESP_LOGW(TAG, "Microphone read failed: %d", ret);
         vTaskDelay(pdMS_TO_TICKS(20));
@@ -639,6 +663,9 @@ void audio_playback_begin(void)
     s_play_ended = false;
     s_play_drained = false;
     s_play_busy = false;
+    /* Cloud TTS always preempts local music playback. */
+    s_local_active = false;
+    s_tts_active = true;
     s_output_on = true;
     apply_codec_state_locked();
     if (s_decoder != nullptr) {
@@ -672,6 +699,8 @@ bool audio_playback_push(const uint8_t *opus, size_t len)
         /* Audio arrived without a preceding tts start; begin playback on the fly. */
         s_play_ended = false;
         s_play_drained = false;
+        s_local_active = false;
+        s_tts_active = true;
         s_output_on = true;
         apply_codec_state_locked();
         s_state = AUDIO_STATE_SPEAKING;
@@ -727,12 +756,110 @@ void audio_playback_abort(void)
     s_play_ended = true;
     s_play_drained = true;
     s_play_busy = false;
-    s_output_on = false;
+    s_tts_active = false;
+    /* Keep the speaker on if local music still owns it. */
+    s_output_on = s_local_active;
     apply_codec_state_locked();
     if (s_state == AUDIO_STATE_SPEAKING) {
-        s_state = AUDIO_STATE_IDLE;
+        s_state = s_local_active ? AUDIO_STATE_PLAYING_MUSIC : AUDIO_STATE_IDLE;
     }
     xSemaphoreGive(s_lock);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Local music output path                                                   */
+/* ------------------------------------------------------------------------- */
+
+bool audio_music_begin(void)
+{
+    if (s_codec_dev == nullptr) {
+        return false;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_tts_active) {
+        xSemaphoreGive(s_lock);
+        return false;
+    }
+    s_local_active = true;
+    s_output_on = true;
+    apply_codec_state_locked();
+    bool ok = s_codec_open;
+    if (ok) {
+        s_state = AUDIO_STATE_PLAYING_MUSIC;
+    }
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+bool audio_music_write(const int16_t *pcm, size_t samples)
+{
+    if (pcm == nullptr || samples == 0) {
+        return false;
+    }
+    xSemaphoreTake(s_tx_lock, portMAX_DELAY);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = s_local_active && s_output_on && s_codec_open && !s_tts_active;
+    if (ok) {
+        s_io_active++;
+    }
+    xSemaphoreGive(s_lock);
+    if (ok) {
+        int wr = esp_codec_dev_write(s_codec_dev, (void *)pcm, (int)(samples * sizeof(int16_t)));
+        if (wr != ESP_CODEC_DEV_OK) {
+            static int err_cnt;
+            if ((err_cnt++ % 50) == 0) {
+                ESP_LOGW(TAG, "Music write failed: %d", wr);
+            }
+            ok = false;
+        }
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        s_io_active--;
+        xSemaphoreGive(s_lock);
+    }
+    xSemaphoreGive(s_tx_lock);
+    return ok;
+}
+
+void audio_music_end(void)
+{
+    if (s_codec_dev == nullptr) {
+        return;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_local_active = false;
+    if (!s_tts_active) {
+        s_output_on = false;
+        apply_codec_state_locked();
+        if (s_state == AUDIO_STATE_PLAYING_MUSIC) {
+            s_state = AUDIO_STATE_IDLE;
+        }
+    }
+    xSemaphoreGive(s_lock);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Speaker volume                                                            */
+/* ------------------------------------------------------------------------- */
+
+void audio_set_volume(int volume)
+{
+    if (volume < 0) {
+        volume = 0;
+    }
+    if (volume > 100) {
+        volume = 100;
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_volume = volume;
+    if (s_codec_open && s_codec_dev != nullptr) {
+        esp_codec_dev_set_out_vol(s_codec_dev, s_volume);
+    }
+    xSemaphoreGive(s_lock);
+}
+
+int audio_get_volume(void)
+{
+    return s_volume;
 }
 
 static void playback_task(void *arg)
@@ -742,6 +869,7 @@ static void playback_task(void *arg)
         xSemaphoreTake(s_play_wake, portMAX_DELAY);
 
         for (;;) {
+            xSemaphoreTake(s_tx_lock, portMAX_DELAY);
             xSemaphoreTake(s_lock, portMAX_DELAY);
             play_packet_t *pkt = s_play_head;
             if (pkt == nullptr) {
@@ -749,6 +877,7 @@ static void playback_task(void *arg)
                     s_play_drained = true;
                 }
                 xSemaphoreGive(s_lock);
+                xSemaphoreGive(s_tx_lock);
                 break;
             }
             s_play_head = pkt->next;
@@ -759,6 +888,7 @@ static void playback_task(void *arg)
 
             if (pkt->generation != s_play_generation || s_decoder == nullptr || !s_output_on) {
                 xSemaphoreGive(s_lock);
+                xSemaphoreGive(s_tx_lock);
                 free(pkt);
                 continue;
             }
@@ -779,12 +909,15 @@ static void playback_task(void *arg)
             esp_audio_dec_info_t dec_info = {0};
             esp_audio_err_t ret = esp_opus_dec_decode(s_decoder, &raw, &out_frame, &dec_info);
             if (ret == ESP_AUDIO_ERR_OK && out_frame.decoded_size > 0 && s_codec_open) {
+                s_io_active++;
                 esp_codec_dev_write(s_codec_dev, s_dec_pcm, (int)out_frame.decoded_size);
+                s_io_active--;
             } else if (ret != ESP_AUDIO_ERR_OK) {
                 ESP_LOGW(TAG, "Opus decode failed: %d", (int)ret);
             }
             s_play_busy = false;
             xSemaphoreGive(s_lock);
+            xSemaphoreGive(s_tx_lock);
             free(pkt);
         }
     }
@@ -797,9 +930,10 @@ static void playback_task(void *arg)
 esp_err_t audio_init(void)
 {
     s_lock = xSemaphoreCreateMutex();
+    s_tx_lock = xSemaphoreCreateMutex();
     s_capture_done = xSemaphoreCreateBinary();
     s_play_wake = xSemaphoreCreateBinary();
-    if (s_lock == nullptr || s_capture_done == nullptr || s_play_wake == nullptr) {
+    if (s_lock == nullptr || s_tx_lock == nullptr || s_capture_done == nullptr || s_play_wake == nullptr) {
         return ESP_ERR_NO_MEM;
     }
 

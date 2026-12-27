@@ -7,6 +7,9 @@ idf_component_register(
         "status_led.c"
         "assistant.c"
         "web_ui.c"
+        "usb_storage.c"
+        "music_player.c"
+        "mcp_server.c"
     INCLUDE_DIRS "."
     EMBED_TXTFILES "web/index.html"
     REQUIRES
@@ -26,5 +29,6 @@ idf_component_register(
         spi_flash
         esp_app_format
         esp_timer
+        fatfs
         espressif__esp-sr
 )

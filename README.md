@@ -15,6 +15,10 @@
   - 连续对话的静默等待期间单击：直接结束本轮会话，回到唤醒待命。
   - 长按 10 秒：清除 WiFi 配置并重启进入配网模式。
 - **WS2812 状态灯（GPIO60）**：不同颜色/节奏指示配网、联网、激活、待命（已武装唤醒）、聆听、思考、说话、错误等状态。
+- **U 盘音乐播放（USB Host / OTG + FAT32）**：插入 FAT32 U 盘后自动挂载到 `/usb` 并扫描 `.mp3` / `.wav` / `.flac`（支持 16/24-bit，中文长文件名，递归扫描最多 2 层子目录、最多 128 首）。播放时在设备端解码、混为单声道并重采样到 24 kHz 由 ES8311 输出，与云端 TTS 共享功放（TTS 优先，音乐自动让出并恢复）。
+  - 语音控制（方案 A，STT 关键词本地拦截）：“播放音乐 / 下一首 / 上一首 / 暂停播放 / 继续播放 / 停止播放 / 播放《歌名》/ 大点声 / 小点声 / 音量 60 / 静音”等，命中后设备本地立即执行，不上云也不影响对话状态；未命中则正常交给云端大模型。
+  - 小智 MCP 工具（方案 B，设备端 MCP server）：在 OTA 与 WebSocket `hello` 中声明 `mcp: true`，响应服务端下发的 `mcp` JSON-RPC 消息（`initialize` / `ping` / `tools/list` / `tools/call`），对外提供 `self.music.play`、`self.music.play_song`、`self.music.pause`、`self.music.resume`、`self.music.stop`、`self.music.next`、`self.music.prev`、`self.music.list`、`self.music.status`、`self.audio.set_volume` 共 10 个工具，供云端大模型在对话中直接调用。
+  - 对话打断/恢复：唤醒词触发或按键开始一轮对话时自动暂停 U 盘音乐，本轮会话结束回到待命后自动继续播放。
 
 ## 硬件与引脚
 
@@ -48,6 +52,9 @@ main/
   web_ui.[ch]             HTTP 服务器与 API（内嵌 index.html）
   web/index.html          配网页面 + 状态面板（单文件 HTML/CSS/JS）
   audio.[ch]              ES8311 + I2S + Opus 编解码、唤醒词采集/上行采集/播放任务、能量 VAD
+  usb_storage.[ch]        USB Host / MSC 驱动、FAT32 U 盘挂载（/usb）与热插拔事件
+  music_player.[ch]       U 盘曲库扫描、MP3/WAV/FLAC 解码 + 重采样播放、播放控制、STT 关键词解析
+  mcp_server.[ch]         设备端 MCP server（JSON-RPC 2.0，音乐/音量工具）
   wake_word.[ch]          esp-sr WakeNet9 唤醒词封装（模型加载、按帧检测）
   prompt_sound.h          唤醒提示音“我在”（24 kHz / 60 ms Opus 帧，自动生成）
   assistant.[ch]          小智 OTA/激活、WebSocket 协议、唤醒/连续对话状态机、按键任务
@@ -115,6 +122,8 @@ curl -X POST http://<设备IP>/api/wifi/forget
 | GET | `/api/scan` | 扫描附近 WiFi（仅配网模式可用，否则 409） |
 | POST | `/api/wifi` | 保存凭据并重启，Body：`{"ssid":"...","password":"..."}` |
 | POST | `/api/wifi/forget` | 清除 WiFi 配置并重启进入配网模式 |
+| GET | `/api/music` | U 盘音乐状态：`mounted`、`track_count`、`current_index`、`current_name`、`state`（`idle`/`playing`/`paused`）、`paused_by_voice`、`position_ms`、`duration_ms`、`source_rate`、`volume` |
+| POST | `/api/music/control` | 控制播放，Body：`{"action":"play"|"pause"|"resume"|"stop"|"next"|"prev"|"toggle"|"play_index","index":N}`，返回最新状态；不可执行时返回 409 |
 
 `state` 取值：`BOOT` / `WIFI_CONFIG` / `PROVISIONING` / `ACTIVATION` / `READY` / `CONNECTING` / `LISTENING` / `THINKING` / `SPEAKING` / `ERROR`。
 
@@ -154,3 +163,4 @@ curl -X POST http://<设备IP>/api/wifi/forget
 - **串口日志无输出 / 编译找不到 gcc**：需按上文显式设置 IDF 环境变量并先执行 `set-target esp32s31`。
 - **唤醒词无反应**：先看启动日志是否出现 `Wake word "Jarvis" ready` 和待命后的 `Wake word listening armed`。若出现 `No speech models found in the "model" partition`，说明模型分区没有烧录，请执行一次完整的 `idf.py -p COMx flash`（不要只用 `app-flash`）确认日志里有 `Writing 'srmodels/srmodels.bin' at 0x00410000`；若创建模型失败，检查 `sdkconfig` 中 `CONFIG_SR_WN_WN9_JARVIS_TTS=y` 且 `partitions.csv` 中有 `model` 分区。
 - **唤醒后没有回应/连续对话长时间不结束**：确认日志出现 `Follow-up window expired` 后是否回到待命；若云端在 `mode=auto` 下不主动判断说话结束，可查看 `stt`/`tts` 日志并把日志发出来定位。
+- **U 盘不识别 / 无法播放**：确认 U 盘为 FAT32 且插在 USB Host/OTG 口；启动或插入后日志应出现 `U disk mounted` 与 `Music library: N track(s) found on /usb`。若某首歌被跳过，日志会给出原因（如 `Unsupported 32-bit audio`、`Decode error`）；FLAC/WAV/MP3 均直接由设备解码，不需要云端参与。播放时也可以打开面板上的“U 盘音乐”卡片，或用 `GET /api/music`、`POST /api/music/control` 调试。

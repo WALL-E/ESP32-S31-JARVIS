@@ -52,3 +52,11 @@ CONFIG_SR_WN_WN9_JARVIS_TTS=y
 
 # Continuous conversation: keep listening for a follow-up after each reply.
 CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC=12
+
+# U disk (FAT32) music library: long file names, UTF-8 API, Chinese code page.
+CONFIG_FATFS_VOLUME_COUNT=2
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_CODEPAGE_936=y
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+CONFIG_USB_HOST_HUBS_SUPPORTED=y

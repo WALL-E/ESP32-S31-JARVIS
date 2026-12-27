@@ -1,0 +1,30 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "wifi_portal.c"
+        "audio.c"
+        "wake_word.c"
+        "status_led.c"
+        "assistant.c"
+        "web_ui.c"
+    INCLUDE_DIRS "."
+    EMBED_TXTFILES "web/index.html"
+    REQUIRES
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        esp_http_client
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_i2s
+        nvs_flash
+        mbedtls
+        cjson
+        lwip
+        app_update
+        spi_flash
+        esp_app_format
+        esp_timer
+        espressif__esp-sr
+)

@@ -1,0 +1,156 @@
+# ESP32-S31-JARVIS
+
+基于 **ESP32-S31-Function-CoreBoard-1**（ESP32-S31-WROOM-3，16 MB Flash + 16 MB Octal PSRAM）的语音助手固件，
+云端接入 **xiaozhi.me** 官方服务（`https://api.tenclass.net/xiaozhi/ota/`），内置 WiFi Portal 配网页面与实时状态面板。
+
+## 功能一览
+
+- **WiFi Portal 配网**：未配置或连接失败时自动开启热点 `JARVIS-XXXX`，访问 `http://192.168.4.1/` 即可扫描/选择网络并输入密码；支持 Captive Portal 自动弹窗（手机连上热点后自动跳出页面）。
+- **联网状态面板**：联网后在同一页面（`http://<设备IP>/`）展示配网/激活/对话状态、激活码、最近对话、WiFi 信号、设备信息与内存占用。
+- **小智云端对话**：OTA 引导获取 WebSocket 地址与 Token，未绑定设备时显示激活码并在设备绑定后自动继续；支持 Opus 语音上行 / 下行播放。
+- **语音唤醒词**：基于 esp-sr WakeNet9（模型 `wn9_jarvis_tts`）的离线唤醒，待命时直接说“**Jarvis**”即可开始对话，唤醒后播放“我在”提示音；模型存放在独立 `model` 分区（`build/srmodels/srmodels.bin`）。
+- **连续对话**：每轮回答播放结束后自动重新打开麦克风（`listen start mode=auto`，由云端 VAD 判断说话结束），无需重复唤醒或按键；静默超过 `CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC`（默认 12 秒）后自动结束会话并回到唤醒待命。
+- **按键交互（BOOT 键，GPIO61）**：
+  - 单击：待命时以按住说话模式开始聆听（`mode=manual`）→ 再点结束并发送；AI 回答过程中单击可打断（barge-in）并立即重新说话。
+  - 连续对话的静默等待期间单击：直接结束本轮会话，回到唤醒待命。
+  - 长按 10 秒：清除 WiFi 配置并重启进入配网模式。
+- **WS2812 状态灯（GPIO60）**：不同颜色/节奏指示配网、联网、激活、待命（已武装唤醒）、聆听、思考、说话、错误等状态。
+
+## 硬件与引脚
+
+| 功能 | GPIO | 说明 |
+| --- | --- | --- |
+| I2C SDA / SCL | 51 / 50 | ES8311 控制总线（地址 0x18） |
+| I2S MCLK | 52 | ES8311 主时钟 |
+| I2S BCLK | 53 | 位时钟 |
+| I2S DIN | 54 | 麦克风数据（ADC 输入） |
+| I2S WS/LRCK | 55 | 左右声道时钟 |
+| I2S DOUT | 56 | 播放数据（DAC 输出） |
+| PA 控制 | 57 | NS4150B CTRL，高有效 |
+| WS2812 | 60 | 经反相 MOS 驱动，`invert_out = true` |
+| BOOT 键 | 61 | 低有效 |
+
+音频链路：ES8311（24 kHz 采集/播放）+ NS4150B 功放 + 板载喇叭（J9）。
+上行语音以 24 kHz 采集后抽取为 16 kHz 送入 Opus 编码（60 ms 帧）；下行 Opus 以 24 kHz 解码播放。功放仅在播放时使能，录音时强制静音避免回声。
+
+## 目录结构
+
+```
+CMakeLists.txt            顶层工程（版本 1.0.0）
+partitions.csv            nvs / phy_init / factory(4 MB) / model(2 MB)
+sdkconfig.defaults        16 MB Flash、Octal PSRAM、WiFi 缓冲、WakeNet9（Jarvis）等默认配置
+tools/
+  gen_prompt_header.py    将 Ogg/Opus 提示音转换为 C 头文件（生成 prompt_sound.h）
+main/
+  main.c                  app_main：NVS、LED、NetIF、音频、配网/助手启动
+  board_config.h          板级引脚与音频常量
+  wifi_portal.[ch]        WiFi STA/APSTA、Captive DNS、NVS 凭据、复位重启
+  web_ui.[ch]             HTTP 服务器与 API（内嵌 index.html）
+  web/index.html          配网页面 + 状态面板（单文件 HTML/CSS/JS）
+  audio.[ch]              ES8311 + I2S + Opus 编解码、唤醒词采集/上行采集/播放任务、能量 VAD
+  wake_word.[ch]          esp-sr WakeNet9 唤醒词封装（模型加载、按帧检测）
+  prompt_sound.h          唤醒提示音“我在”（24 kHz / 60 ms Opus 帧，自动生成）
+  assistant.[ch]          小智 OTA/激活、WebSocket 协议、唤醒/连续对话状态机、按键任务
+  status_led.[ch]         WS2812 状态灯模式
+  Kconfig.projbuild       OTA URL、输出音量、连续对话超时等可配置项
+```
+
+## 构建与烧录
+
+需要 ESP-IDF **v6.1.1**（目标 `esp32s31`）。在 PowerShell 中：
+
+```powershell
+$env:IDF_PATH='C:\esp\v6.1.1\esp-idf'
+$env:IDF_TOOLS_PATH='C:\Espressif\tools'
+$env:IDF_PYTHON_ENV_PATH='C:\Espressif\tools\python\v6.1.1\venv'
+$env:ESP_IDF_VERSION='6.1.1'
+$env:PATH='C:\Espressif\tools\python\v6.1.1\venv\Scripts;C:\Espressif\tools\riscv32-esp-elf\esp-15.2.0_20251204\riscv32-esp-elf\bin;C:\Espressif\tools\cmake\4.0.3\bin;C:\Espressif\tools\ninja\1.12.1;' + $env:PATH
+
+& 'C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe' C:\esp\v6.1.1\esp-idf\tools\idf.py -C C:\Users\18601\Desktop\ESP32-S31-JARVIS set-target esp32s31
+& 'C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe' C:\esp\v6.1.1\esp-idf\tools\idf.py -C C:\Users\18601\Desktop\ESP32-S31-JARVIS build
+& 'C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe' C:\esp\v6.1.1\esp-idf\tools\idf.py -C C:\Users\18601\Desktop\ESP32-S31-JARVIS -p COMx flash monitor
+```
+
+首次构建或修改 `sdkconfig.defaults` 后需执行 `set-target`（或删除 `sdkconfig` + `build/` 重新生成）。
+首次构建会从组件仓库下载 `espressif/esp-sr`（含 esp-dl），耗时较长。
+产物：`build/ESP32-S31-JARVIS.bin`（约 3.3 MB，factory 分区剩余约 21%）；`build/srmodels/srmodels.bin`（约 0.85 MB，写入 `model` 分区 0x410000）。
+`idf.py flash` 会自动同时烧录应用、分区表和 `srmodels.bin`；仅改了应用代码时可用 `idf.py app-flash` 快速升级。
+
+## 使用流程
+
+### 1. 配网
+
+1. 首次上电（或长按 BOOT 键 10 秒清除配置后），设备开启开放热点 `JARVIS-XXXX`（XX 为 MAC 末两字节），状态灯蓝色呼吸。
+2. 手机连接该热点，浏览器访问 `http://192.168.4.1/`（Captive Portal 通常会自动弹出）。
+3. 在页面中选择 WiFi 并输入密码（支持开放网络与 64 位十六进制 PSK），点击“保存并连接”。
+4. 设备写入 NVS（命名空间 `wifi_cfg`）后自动重启，连接成功后热点消失；在路由器管理页找到设备 IP，打开 `http://<设备IP>/` 进入状态面板。
+
+### 2. 激活
+
+联网后设备向小智云端请求配置。若设备尚未绑定，面板与串口日志会显示 6 位激活码（状态灯琥珀色闪烁）。
+打开 <https://xiaozhi.me/> 控制台添加设备并输入激活码，绑定后设备自动获取 WebSocket 地址并进入“待命”。
+
+### 3. 对话（语音唤醒 + 连续对话）
+
+待命状态下（状态灯绿色暗亮，串口已打印 `Wake word "Jarvis" ready` 与 `Wake word listening armed`）：
+
+1. 直接说 **“Jarvis”**：设备检测到唤醒词后播放提示音“我在”，连接云端语音通道并自动开始聆听（`mode=auto`）。听到“我在”后直接说出问题，停顿后云端 VAD 会自动判断说话结束并生成回答。
+2. 回答播放结束后**自动继续聆听**（连续对话，状态回到“正在聆听”），可以直接追问，无需再次唤醒；静默超过 `CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC` 秒后会话自动结束，回到待命并重新武装唤醒词。
+3. 也可以用 BOOT 键：待命时短按进入按住说话模式（`mode=manual`），再短按发送；回答过程中短按可打断并重新说话；连续对话静默等待时短按会结束本次会话回到待命。
+
+### 复位配网
+
+在状态面板点击“重新配网”，或长按 BOOT 键 10 秒；也可通过 API：
+
+```bash
+curl -X POST http://<设备IP>/api/wifi/forget
+```
+
+## Web API
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/` | 配网页面 / 状态面板（按当前模式自动切换） |
+| GET | `/api/status` | 设备状态：`mode`、`state`、`ip`、`wifi_ssid`、`rssi`、`activation_code`、`ws_connected`、`last_user_text`、`last_assistant_text`、`last_error`、`free_heap` 等 |
+| GET | `/api/scan` | 扫描附近 WiFi（仅配网模式可用，否则 409） |
+| POST | `/api/wifi` | 保存凭据并重启，Body：`{"ssid":"...","password":"..."}` |
+| POST | `/api/wifi/forget` | 清除 WiFi 配置并重启进入配网模式 |
+
+`state` 取值：`BOOT` / `WIFI_CONFIG` / `PROVISIONING` / `ACTIVATION` / `READY` / `CONNECTING` / `LISTENING` / `THINKING` / `SPEAKING` / `ERROR`。
+
+## 小智云端协议摘要
+
+- **OTA 引导**：`POST https://api.tenclass.net/xiaozhi/ota/`，头部带 `Device-Id`（MAC）、`Client-Id`（持久化 UUID v4）、`Activation-Version: 1`、`User-Agent`、`Accept-Language: zh-CN`；返回 `websocket.url/token/version` 或 `activation.code/challenge/message`。
+- **激活轮询**：`POST .../ota/activate`，每 3 秒一次，`202` 表示等待绑定，`200` 表示激活成功。
+- **WebSocket**：头部 `Authorization: Bearer <token>`、`Protocol-Version`、`Device-Id`、`Client-Id`；连接后发送 `hello`（version 1、transport websocket、opus 16 kHz / 单声道 / 60 ms），等待服务端 `hello`（会话音频 24 kHz）。
+- **文本帧**：发送 `listen start`（`mode` 为 `manual` / `auto`）、`listen stop`、`listen detect`（携带唤醒词文本）、`abort`；接收 `tts`（start / stop / sentence_start）、`stt`、`llm`、`system`、`error`。`mode=auto` 时由云端 VAD 判断说话结束，设备在 `tts stop` 且播放完后自动再次 `listen start mode=auto` 实现连续对话。
+- **音频帧**：二进制帧为 Opus（协议版本 1 裸 Opus；v2/v3 自动加协议头，默认使用服务端下发的版本）。
+
+## 配置项（menuconfig）
+
+- `CONFIG_JARVIS_OTA_URL`：小智 OTA 地址，默认 `https://api.tenclass.net/xiaozhi/ota/`。
+- `CONFIG_JARVIS_OUTPUT_VOLUME`：播放音量 0-100，默认 75。
+- `CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC`：连续对话静默超时（秒），默认 12。
+- `CONFIG_SR_WN_WN9_JARVIS_TTS`：在 menuconfig `ESP Speech Recognition` 中启用 WakeNet9“Jarvis”模型（默认已开启）。esp-sr 自带模型中没有“你好小张”，若要改用该唤醒词需向乐鑫申请定制模型后替换 `wake_word.h` 中的模型名与显示文本。
+
+## 状态灯
+
+| 模式 | 效果 |
+| --- | --- |
+| 配网模式 | 蓝色呼吸 |
+| 连接云端（PROVISIONING） | 青色慢闪 |
+| 等待激活（ACTIVATION） | 琥珀色闪烁 |
+| 待命（READY） | 绿色暗亮 |
+| 建立会话（CONNECTING） | 蓝色快闪 |
+| 聆听（LISTENING） | 蓝色常亮 |
+| 思考（THINKING） | 紫色呼吸 |
+| 回答（SPEAKING） | 青绿色脉冲 |
+| 错误（ERROR） | 红色闪烁 |
+
+## 常见问题
+
+- **配网热点不出现 / 保存后热点又出现**：表示路由器连接失败。日志显示 `Associated ...` 但 `DHCP did not complete` 时说明 WiFi 已关联成功、只是没拿到 IP：常见原因是家里有多台路由器组成双 NAT/多个 DHCP 服务器，设备可能从错误的 DHCP 拿到冲突地址；保留一台主路由（或把二级路由改为 AP/桥接模式）即可。密码错误会显示 `disconnect reason 2`/`15`，信号弱会显示认证超时。
+- **面板显示“等待激活”**：到 <https://xiaozhi.me/> 控制台添加设备并输入面板上的激活码。
+- **串口日志无输出 / 编译找不到 gcc**：需按上文显式设置 IDF 环境变量并先执行 `set-target esp32s31`。
+- **唤醒词无反应**：先看启动日志是否出现 `Wake word "Jarvis" ready` 和待命后的 `Wake word listening armed`。若出现 `No speech models found in the "model" partition`，说明模型分区没有烧录，请执行一次完整的 `idf.py -p COMx flash`（不要只用 `app-flash`）确认日志里有 `Writing 'srmodels/srmodels.bin' at 0x00410000`；若创建模型失败，检查 `sdkconfig` 中 `CONFIG_SR_WN_WN9_JARVIS_TTS=y` 且 `partitions.csv` 中有 `model` 分区。
+- **唤醒后没有回应/连续对话长时间不结束**：确认日志出现 `Follow-up window expired` 后是否回到待命；若云端在 `mode=auto` 下不主动判断说话结束，可查看 `stt`/`tts` 日志并把日志发出来定位。

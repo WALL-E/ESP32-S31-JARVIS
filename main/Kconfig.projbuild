@@ -1,0 +1,29 @@
+menu "JARVIS Voice Assistant"
+
+    config JARVIS_OTA_URL
+        string "Xiaozhi cloud OTA / bootstrap URL"
+        default "https://api.tenclass.net/xiaozhi/ota/"
+        help
+            The device POSTs its identity here to obtain activation state and the
+            WebSocket URL/token for voice conversations. The official xiaozhi.me
+            cloud endpoint is https://api.tenclass.net/xiaozhi/ota/.
+
+    config JARVIS_OUTPUT_VOLUME
+        int "Speaker output volume (0-100)"
+        range 0 100
+        default 75
+        help
+            Digital volume passed to the ES8311 DAC. The NS4150B amplifier is
+            enabled only while assistant audio is playing.
+
+    config JARVIS_FOLLOWUP_TIMEOUT_SEC
+        int "Continuous conversation follow-up timeout (seconds)"
+        range 3 60
+        default 12
+        help
+            After a reply the microphone re-opens automatically so the user can
+            keep talking without the wake word. If no speech is detected for
+            this many seconds the session ends and the device returns to
+            wake-word standby.
+
+endmenu

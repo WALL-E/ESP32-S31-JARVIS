@@ -65,6 +65,7 @@ main/
   ota_client.[ch]         小智 OTA 配置获取、激活轮询（独立的 HTTP/JSON 客户端）
   assistant.[ch]          小智 WebSocket 协议、唤醒/连续对话状态机、事件队列、按键任务
   status_led.[ch]         WS2812 状态灯模式
+  esp_dl_strip_req.yml    esp-dl 裁剪补充需求（补回 WakeNet10 的 PIE Add/Mul 内核）
   Kconfig.projbuild       OTA URL、输出音量、连续对话超时等可配置项
 ```
 
@@ -86,9 +87,9 @@ $env:PATH='C:\Espressif\tools\python\v6.1.1\venv\Scripts;C:\Espressif\tools\risc
 
 首次构建或修改 `sdkconfig.defaults` 后需执行 `set-target`（或删除 `sdkconfig` + `build/` 重新生成）。
 首次构建会从组件仓库下载 `espressif/esp-sr`（含 esp-dl），耗时较长。
-产物：`build/ESP32-S31-JARVIS.bin`（约 1.9 MB / 0x1e3480，factory 分区剩余约 69%）；`build/srmodels/srmodels.bin`（约 0.83 MB，写入 `model` 分区 0x610000）。
+产物：`build/ESP32-S31-JARVIS.bin`（约 1.9 MB / 0x1e68c0，factory 分区剩余约 68%）；`build/srmodels/srmodels.bin`（约 0.83 MB，写入 `model` 分区 0x610000）。
 
-体积优化：`sdkconfig.defaults` 已启用 `CONFIG_ESPDL_COMPILE_STRIP=y`（按 WakeNet10 实际用到的算子/内核裁剪 esp-dl，省约 1.6 MB），并关闭未使用的音频编解码器（仅保留 Opus 语音与 MP3/FLAC/PCM/WAV 音乐解码，省约 0.4 MB）；两项合计使固件从约 4.1 MB 降到约 1.9 MB。
+体积优化：`sdkconfig.defaults` 已启用 `CONFIG_ESPDL_COMPILE_STRIP=y`（按 WakeNet10 实际用到的算子/内核裁剪 esp-dl，省约 1.6 MB），并关闭未使用的音频编解码器（仅保留 Opus 语音与 MP3/FLAC/PCM/WAV 音乐解码，省约 0.4 MB）；两项合计使固件从约 4.1 MB 降到约 1.9 MB。注意 esp-sr 自带的裁剪清单把 `Add`/`Mul` 内核留空，会导致运行时报 `no Mul/Add kernel for packed key 0x..` 且逐元素算子被跳过；`main/esp_dl_strip_req.yml` 通过 `esp_dl_strip_add()` 补回了 PIE 的 int8/int16 `Add`/`Mul` 内核（约 +13 KB）。
 `idf.py flash` 会自动同时烧录应用、分区表和 `srmodels.bin`；仅改了应用代码时可用 `idf.py app-flash` 快速升级。
 
 ## 使用流程

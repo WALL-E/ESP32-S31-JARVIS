@@ -37,3 +37,16 @@ idf_component_register(
         fatfs
         espressif__esp-sr
 )
+
+# Register the extra element-wise kernels needed by WakeNet10 when esp-dl
+# operator stripping is enabled (CONFIG_ESPDL_COMPILE_STRIP).
+idf_build_get_property(build_components BUILD_COMPONENTS)
+if("espressif__esp-dl" IN_LIST build_components)
+    idf_component_get_property(espdl_dir espressif__esp-dl COMPONENT_DIR)
+elseif("esp-dl" IN_LIST build_components)
+    idf_component_get_property(espdl_dir esp-dl COMPONENT_DIR)
+endif()
+if(espdl_dir AND EXISTS "${espdl_dir}/cmake/strip.cmake")
+    include(${espdl_dir}/cmake/strip.cmake)
+    esp_dl_strip_add("${CMAKE_CURRENT_LIST_DIR}/esp_dl_strip_req.yml")
+endif()

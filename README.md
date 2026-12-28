@@ -103,12 +103,12 @@ $env:PATH='C:\Espressif\tools\python\v6.1.1\venv\Scripts;C:\Espressif\tools\risc
 
 ### 2. 激活
 
-联网后设备向小智云端请求配置。若设备尚未绑定，面板与串口日志会显示 6 位激活码（状态灯琥珀色闪烁）。
+联网后设备向小智云端请求配置。若设备尚未绑定，面板与串口日志会显示 6 位激活码（未激活时状态灯为白色呼吸）。
 打开 <https://xiaozhi.me/> 控制台添加设备并输入激活码，绑定后设备自动获取 WebSocket 地址并进入“待命”。
 
 ### 3. 对话（语音唤醒 + 连续对话）
 
-待命状态下（状态灯绿色暗亮，串口已打印 `Wake word "你好小智" ready` 与 `Wake word listening armed`）：
+待命状态下（已激活时状态灯为绿色呼吸，串口已打印 `Wake word "你好小智" ready` 与 `Wake word listening armed`）：
 
 1. 直接说 **“你好小智”**：设备检测到唤醒词后播放提示音“我在”，连接云端语音通道并自动开始聆听（`mode=auto`）。听到“我在”后直接说出问题，停顿后云端 VAD 会自动判断说话结束并生成回答。
 2. 回答播放结束后**自动继续聆听**（连续对话，状态回到“正在聆听”），可以直接追问，无需再次唤醒；静默超过 `CONFIG_JARVIS_FOLLOWUP_TIMEOUT_SEC` 秒后会话自动结束，回到待命并重新武装唤醒词。
@@ -157,8 +157,8 @@ curl -X POST http://<设备IP>/api/wifi/forget
 | --- | --- |
 | 配网模式 | 蓝色呼吸 |
 | 连接云端（PROVISIONING） | 青色慢闪 |
-| 等待激活（ACTIVATION） | 琥珀色闪烁 |
-| 待命（READY） | 绿色暗亮 |
+| 未激活 / 等待激活（ACTIVATION） | 白色呼吸 |
+| 已激活待命（READY） | 绿色呼吸 |
 | 建立会话（CONNECTING） | 蓝色快闪 |
 | 聆听（LISTENING） | 蓝色常亮 |
 | 思考（THINKING） | 紫色呼吸 |

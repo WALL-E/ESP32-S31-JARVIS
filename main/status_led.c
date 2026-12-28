@@ -91,7 +91,7 @@ void status_led_init(void)
         .max_leds = 1,
         .led_model = LED_MODEL_WS2812,
         .color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB,
-        .flags.invert_out = true, /* on-board NMOS Q1 inverts GPIO60 before the WS2812 DIN pin */
+        .flags.invert_out = false, /* board drives WS2812 DIN directly from GPIO60 */
     };
     led_strip_rmt_config_t rmt_cfg = {
         .clk_src = RMT_CLK_SRC_DEFAULT,

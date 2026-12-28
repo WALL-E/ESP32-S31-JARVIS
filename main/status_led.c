@@ -10,6 +10,9 @@
 
 static const char *TAG = "status_led";
 
+/* Global brightness scale for every mode (0..255 PWM value = color * level * scale). */
+#define LED_BRIGHTNESS_SCALE 24.0f
+
 static led_strip_handle_t s_strip;
 static volatile led_mode_t s_mode = LED_MODE_OFF;
 
@@ -76,9 +79,9 @@ static void led_task(void *arg)
             break;
         }
 
-        write_led((uint8_t)(r * level * 64.0f),
-                  (uint8_t)(g * level * 64.0f),
-                  (uint8_t)(b * level * 64.0f));
+        write_led((uint8_t)(r * level * LED_BRIGHTNESS_SCALE),
+                  (uint8_t)(g * level * LED_BRIGHTNESS_SCALE),
+                  (uint8_t)(b * level * LED_BRIGHTNESS_SCALE));
         tick++;
         vTaskDelay(pdMS_TO_TICKS(40));
     }

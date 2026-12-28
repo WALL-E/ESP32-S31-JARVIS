@@ -14,6 +14,15 @@
 
 static const char *TAG = "usb_storage";
 
+#define USB_EVENT_QUEUE_LEN  4
+#define USB_HOST_TASK_STACK  4096
+#define USB_HOST_TASK_PRIO   4
+#define USB_MSC_TASK_STACK   4096
+#define USB_MSC_TASK_PRIO    5
+#define USB_HOST_POLL_MS     20
+#define USB_FAT_MAX_FILES    5
+#define USB_FAT_ALLOC_UNIT   4096
+
 typedef struct {
     enum {
         USB_EVT_CONNECTED,
@@ -31,6 +40,22 @@ static msc_host_vfs_handle_t s_vfs;
 static volatile bool s_mounted;
 static usb_storage_cb_t s_cb;
 static TaskHandle_t s_usb_task;
+
+/* Releases the VFS mount (if any) and the MSC device handle. */
+static void release_msc_device(void)
+{
+    if (s_vfs != NULL) {
+        esp_err_t err = msc_host_vfs_unregister(s_vfs);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "msc_host_vfs_unregister failed: %s", esp_err_to_name(err));
+        }
+        s_vfs = NULL;
+    }
+    if (s_msc_dev != NULL) {
+        msc_host_uninstall_device(s_msc_dev);
+        s_msc_dev = NULL;
+    }
+}
 
 static void msc_event_cb(const msc_host_event_t *event, void *arg)
 {
@@ -67,19 +92,14 @@ static void mount_device(uint8_t address)
 
     const esp_vfs_fat_mount_config_t mount_cfg = {
         .format_if_mount_failed = false,
-        .max_files = 5,
-        .allocation_unit_size = 4096,
+        .max_files = USB_FAT_MAX_FILES,
+        .allocation_unit_size = USB_FAT_ALLOC_UNIT,
     };
     esp_err_t err = msc_host_vfs_register(s_msc_dev, USB_STORAGE_MOUNT_PATH, &mount_cfg, &s_vfs);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to mount U disk at %s: %s (only FAT/FAT32 is supported)",
                  USB_STORAGE_MOUNT_PATH, esp_err_to_name(err));
-        if (s_vfs != NULL) {
-            msc_host_vfs_unregister(s_vfs);
-            s_vfs = NULL;
-        }
-        msc_host_uninstall_device(s_msc_dev);
-        s_msc_dev = NULL;
+        release_msc_device();
         return;
     }
 
@@ -108,15 +128,7 @@ static void unmount_device(msc_host_device_handle_t handle)
     if (s_cb != NULL) {
         s_cb(false);
     }
-    if (s_vfs != NULL) {
-        esp_err_t err = msc_host_vfs_unregister(s_vfs);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "msc_host_vfs_unregister failed: %s", esp_err_to_name(err));
-        }
-        s_vfs = NULL;
-    }
-    msc_host_uninstall_device(s_msc_dev);
-    s_msc_dev = NULL;
+    release_msc_device();
     ESP_LOGI(TAG, "U disk unmounted");
 }
 
@@ -137,8 +149,8 @@ static void usb_task(void *arg)
 
     msc_host_driver_config_t msc_cfg = {
         .create_backround_task = true,
-        .task_priority = 5,
-        .stack_size = 4096,
+        .task_priority = USB_MSC_TASK_PRIO,
+        .stack_size = USB_MSC_TASK_STACK,
         .callback = msc_event_cb,
     };
     err = msc_host_install(&msc_cfg);
@@ -153,7 +165,7 @@ static void usb_task(void *arg)
 
     for (;;) {
         uint32_t event_flags = 0;
-        usb_host_lib_handle_events(pdMS_TO_TICKS(20), &event_flags);
+        usb_host_lib_handle_events(pdMS_TO_TICKS(USB_HOST_POLL_MS), &event_flags);
 
         usb_msg_t msg;
         while (xQueueReceive(s_usb_q, &msg, 0) == pdTRUE) {
@@ -179,11 +191,11 @@ esp_err_t usb_storage_init(void)
     if (s_usb_task != NULL) {
         return ESP_OK;
     }
-    s_usb_q = xQueueCreate(4, sizeof(usb_msg_t));
+    s_usb_q = xQueueCreate(USB_EVENT_QUEUE_LEN, sizeof(usb_msg_t));
     if (s_usb_q == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(usb_task, "usb_host", 4096, NULL, 4, &s_usb_task) != pdPASS) {
+    if (xTaskCreate(usb_task, "usb_host", USB_HOST_TASK_STACK, NULL, USB_HOST_TASK_PRIO, &s_usb_task) != pdPASS) {
         vQueueDelete(s_usb_q);
         s_usb_q = NULL;
         return ESP_ERR_NO_MEM;

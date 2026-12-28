@@ -27,7 +27,20 @@ static const char *TAG = "wifi_portal";
 #define PORTAL_AP_PREFIX    "JARVIS-"
 #define PORTAL_IP           "192.168.4.1"
 #define CONNECT_TIMEOUT_MS  20000
+#define ASSOC_TIMEOUT_MS    8000
 #define JOIN_MAX_ATTEMPTS   3
+#define JOIN_POLL_MS        100
+#define JOIN_RETRY_DELAY_MS 800
+#define AP_STOP_SETTLE_MS   50
+#define AP_CHANNEL          6
+#define AP_MAX_CONNECTIONS  4
+#define SAVE_RESTART_MS     900
+#define FORGET_RESTART_MS   250
+#define DNS_REPLY_MAX       600
+#define DNS_PORT            53
+#define DNS_HEADER_LEN      12
+#define DNS_TTL_SECONDS     60
+#define DNS_ANSWER_LEN      16 /* name pointer + type/class/ttl/rdlen + IPv4 */
 
 static bool s_config_mode = true;
 static volatile bool s_got_ip = false;
@@ -113,7 +126,7 @@ esp_err_t wifi_portal_save_and_restart(const char *ssid, const char *password)
     esp_err_t err = store_credentials(ssid, password);
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "Saved Wi-Fi credentials for \"%s\"; restarting", ssid);
-        schedule_restart(900);
+        schedule_restart(SAVE_RESTART_MS);
     } else {
         ESP_LOGE(TAG, "Failed to save Wi-Fi credentials: %s", esp_err_to_name(err));
     }
@@ -124,69 +137,141 @@ void wifi_portal_forget_and_restart(void)
 {
     ESP_LOGW(TAG, "Clearing saved Wi-Fi credentials and entering configuration mode");
     erase_credentials();
-    schedule_restart(250);
+    schedule_restart(FORGET_RESTART_MS);
+}
+
+static void handle_wifi_event(int32_t id, void *data)
+{
+    switch (id) {
+    case WIFI_EVENT_STA_START:
+        ESP_LOGI(TAG, "Station interface started");
+        break;
+    case WIFI_EVENT_STA_CONNECTED: {
+        const wifi_event_sta_connected_t *ev = (const wifi_event_sta_connected_t *)data;
+        s_sta_connected = true;
+        if (ev != NULL) {
+            ESP_LOGI(TAG, "Associated with \"%.*s\" on channel %d", ev->ssid_len,
+                     (const char *)ev->ssid, ev->channel);
+        } else {
+            ESP_LOGI(TAG, "Associated with access point");
+        }
+        break;
+    }
+    case WIFI_EVENT_STA_DISCONNECTED: {
+        const wifi_event_sta_disconnected_t *ev = (const wifi_event_sta_disconnected_t *)data;
+        int reason = ev != NULL ? ev->reason : -1;
+        s_sta_connected = false;
+        s_last_disc_reason = reason;
+        s_got_ip = false;
+        strlcpy(s_ip, "0.0.0.0", sizeof(s_ip));
+        if (!s_config_mode) {
+            ESP_LOGW(TAG, "Station disconnected (reason %d)%s", reason,
+                     s_auto_reconnect ? "; reconnecting" : "");
+            if (s_auto_reconnect) {
+                esp_wifi_connect();
+            }
+        }
+        break;
+    }
+    case WIFI_EVENT_AP_START:
+        ESP_LOGI(TAG, "Configuration hotspot started: %s", s_ap_ssid);
+        break;
+    case WIFI_EVENT_AP_STOP:
+        ESP_LOGI(TAG, "Configuration hotspot stopped");
+        break;
+    default:
+        break;
+    }
+}
+
+static void handle_ip_event(int32_t id, void *data)
+{
+    if (id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
+        snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&ev->ip_info.ip));
+        s_got_ip = true;
+        ESP_LOGI(TAG, "Station obtained IP %s", s_ip);
+    } else if (id == IP_EVENT_STA_LOST_IP) {
+        s_got_ip = false;
+        ESP_LOGW(TAG, "Station lost IP address");
+    }
 }
 
 static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     if (base == WIFI_EVENT) {
-        switch (id) {
-        case WIFI_EVENT_STA_START:
-            ESP_LOGI(TAG, "Station interface started");
-            break;
-        case WIFI_EVENT_STA_CONNECTED: {
-            const wifi_event_sta_connected_t *ev = (const wifi_event_sta_connected_t *)data;
-            s_sta_connected = true;
-            if (ev != NULL) {
-                ESP_LOGI(TAG, "Associated with \"%.*s\" on channel %d", ev->ssid_len,
-                         (const char *)ev->ssid, ev->channel);
-            } else {
-                ESP_LOGI(TAG, "Associated with access point");
-            }
-            break;
-        }
-        case WIFI_EVENT_STA_DISCONNECTED: {
-            const wifi_event_sta_disconnected_t *ev = (const wifi_event_sta_disconnected_t *)data;
-            int reason = ev != NULL ? ev->reason : -1;
-            s_sta_connected = false;
-            s_last_disc_reason = reason;
-            s_got_ip = false;
-            strcpy(s_ip, "0.0.0.0");
-            if (!s_config_mode) {
-                ESP_LOGW(TAG, "Station disconnected (reason %d)%s", reason,
-                         s_auto_reconnect ? "; reconnecting" : "");
-                if (s_auto_reconnect) {
-                    esp_wifi_connect();
-                }
-            }
-            break;
-        }
-        case WIFI_EVENT_AP_START:
-            ESP_LOGI(TAG, "Configuration hotspot started: %s", s_ap_ssid);
-            break;
-        case WIFI_EVENT_AP_STOP:
-            ESP_LOGI(TAG, "Configuration hotspot stopped");
-            break;
-        default:
-            break;
-        }
+        handle_wifi_event(id, data);
     } else if (base == IP_EVENT) {
-        if (id == IP_EVENT_STA_GOT_IP) {
-            const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)data;
-            snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&ev->ip_info.ip));
-            s_got_ip = true;
-            ESP_LOGI(TAG, "Station obtained IP %s", s_ip);
-        } else if (id == IP_EVENT_STA_LOST_IP) {
-            s_got_ip = false;
-            ESP_LOGW(TAG, "Station lost IP address");
-        }
+        handle_ip_event(id, data);
     }
 }
 
 /* ------------------------------------------------------------------------- */
 /* Captive DNS: answer every A query with the portal address.                */
 /* ------------------------------------------------------------------------- */
+
+/* Returns the offset just past the question section, or -1 if malformed. */
+static int dns_question_end(const uint8_t *query, int len)
+{
+    int pos = DNS_HEADER_LEN;
+    while (pos < len && query[pos] != 0) {
+        if ((query[pos] & 0xC0) == 0xC0) {
+            pos += 2;
+            break;
+        }
+        int label_len = query[pos];
+        if (label_len > 63 || pos + 1 + label_len > len) {
+            return -1;
+        }
+        pos += 1 + label_len;
+    }
+    if (pos < 0 || pos >= len) {
+        return -1;
+    }
+    if (query[pos] == 0) {
+        pos += 1;
+    }
+    if (pos + 4 > len) {
+        return -1;
+    }
+    return pos + 4;
+}
+
+/* Builds an A reply pointing the queried name at PORTAL_IP.
+ * Returns the reply length, or 0 if the query is malformed or too large. */
+static int build_dns_reply(const uint8_t *query, int len, uint8_t *reply, size_t reply_cap)
+{
+    static const uint8_t k_portal_ip[4] = { 192, 168, 4, 1 }; /* must match PORTAL_IP */
+    static const uint8_t k_answer[] = {
+        0xC0, 0x0C,                         /* pointer to question name */
+        0x00, 0x01,                         /* TYPE A */
+        0x00, 0x01,                         /* CLASS IN */
+        0x00, 0x00, 0x00, DNS_TTL_SECONDS,  /* TTL */
+        0x00, 0x04,                         /* RDLENGTH */
+    };
+    int question_end = dns_question_end(query, len);
+    if (question_end < 0 || (size_t)question_end + DNS_ANSWER_LEN > reply_cap) {
+        return 0;
+    }
+
+    memcpy(reply, query, (size_t)question_end);
+    reply[2] = 0x81; /* QR=1, RD copied */
+    reply[3] = 0x80; /* RA=1, RCODE=0 */
+    reply[6] = 0x00;
+    reply[7] = 0x01; /* ANCOUNT = 1 */
+    reply[8] = 0x00;
+    reply[9] = 0x00;
+    reply[10] = 0x00;
+    reply[11] = 0x00;
+
+    int p = question_end;
+    memcpy(reply + p, k_answer, sizeof(k_answer));
+    p += (int)sizeof(k_answer);
+    memcpy(reply + p, k_portal_ip, sizeof(k_portal_ip));
+    p += (int)sizeof(k_portal_ip);
+    return p;
+}
 
 static void dns_server_task(void *arg)
 {
@@ -200,7 +285,7 @@ static void dns_server_task(void *arg)
 
     struct sockaddr_in addr = {
         .sin_family = AF_INET,
-        .sin_port = htons(53),
+        .sin_port = htons(DNS_PORT),
         .sin_addr.s_addr = htonl(INADDR_ANY),
     };
     if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -209,75 +294,21 @@ static void dns_server_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    ESP_LOGI(TAG, "Captive DNS listening on 192.168.4.1:53");
+    ESP_LOGI(TAG, "Captive DNS listening on %s:%d", PORTAL_IP, DNS_PORT);
 
     uint8_t query[512];
-    uint8_t reply[600];
+    uint8_t reply[DNS_REPLY_MAX];
     for (;;) {
         struct sockaddr_in client;
         socklen_t client_len = sizeof(client);
         int n = recvfrom(sock, query, sizeof(query), 0, (struct sockaddr *)&client, &client_len);
-        if (n < 12) {
+        if (n < DNS_HEADER_LEN) {
             continue;
         }
-
-        /* Walk the QNAME to find the end of the question section. */
-        int pos = 12;
-        while (pos < n && query[pos] != 0) {
-            if ((query[pos] & 0xC0) == 0xC0) {
-                pos += 2;
-                break;
-            }
-            int label_len = query[pos];
-            if (label_len > 63 || pos + 1 + label_len > n) {
-                pos = -1;
-                break;
-            }
-            pos += 1 + label_len;
+        int reply_len = build_dns_reply(query, n, reply, sizeof(reply));
+        if (reply_len > 0) {
+            sendto(sock, reply, (size_t)reply_len, 0, (struct sockaddr *)&client, client_len);
         }
-        if (pos < 0 || pos >= n) {
-            continue;
-        }
-        if (query[pos] == 0) {
-            pos += 1;
-        }
-        if (pos + 4 > n) {
-            continue;
-        }
-        int question_end = pos + 4;
-        if (question_end + 16 > (int)sizeof(reply)) {
-            continue;
-        }
-
-        memcpy(reply, query, (size_t)question_end);
-        reply[2] = 0x81; /* QR=1, RD copied */
-        reply[3] = 0x80; /* RA=1, RCODE=0 */
-        reply[6] = 0x00;
-        reply[7] = 0x01; /* ANCOUNT = 1 */
-        reply[8] = 0x00;
-        reply[9] = 0x00;
-        reply[10] = 0x00;
-        reply[11] = 0x00;
-
-        int p = question_end;
-        reply[p++] = 0xC0;
-        reply[p++] = 0x0C; /* pointer to question name */
-        reply[p++] = 0x00;
-        reply[p++] = 0x01; /* TYPE A */
-        reply[p++] = 0x00;
-        reply[p++] = 0x01; /* CLASS IN */
-        reply[p++] = 0x00;
-        reply[p++] = 0x00;
-        reply[p++] = 0x00;
-        reply[p++] = 60;   /* TTL 60 s */
-        reply[p++] = 0x00;
-        reply[p++] = 0x04; /* RDLENGTH */
-        reply[p++] = 192;
-        reply[p++] = 168;
-        reply[p++] = 4;
-        reply[p++] = 1;
-
-        sendto(sock, reply, (size_t)p, 0, (struct sockaddr *)&client, client_len);
     }
 }
 
@@ -312,8 +343,8 @@ static esp_err_t apply_ap_config(void)
     wifi_config_t ap_cfg = {0};
     strlcpy((char *)ap_cfg.ap.ssid, s_ap_ssid, sizeof(ap_cfg.ap.ssid));
     ap_cfg.ap.ssid_len = (uint8_t)strlen(s_ap_ssid);
-    ap_cfg.ap.channel = 6;
-    ap_cfg.ap.max_connection = 4;
+    ap_cfg.ap.channel = AP_CHANNEL;
+    ap_cfg.ap.max_connection = AP_MAX_CONNECTIONS;
     ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
     ap_cfg.ap.pmf_cfg.required = false;
     return esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
@@ -327,24 +358,47 @@ static void enter_config_mode(const char *reason)
     web_ui_start();
 }
 
-/* Called after a saved network could not be joined: restart Wi-Fi as AP+STA
- * with the configuration hotspot parameters applied before starting. */
-static void start_config_ap(const char *reason)
+/* Puts the connection bookkeeping into configuration-hotspot state. */
+static void enter_ap_state(void)
 {
     s_config_mode = true;
     s_auto_reconnect = false;
     s_got_ip = false;
     s_sta_connected = false;
-    strcpy(s_ip, PORTAL_IP);
+    strlcpy(s_ip, PORTAL_IP, sizeof(s_ip));
+}
 
-    esp_wifi_disconnect();
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
-    vTaskDelay(pdMS_TO_TICKS(50));
+/* Brings up APSTA with the configuration hotspot applied. When switching from
+ * station mode, stop the station interface first to avoid driver races. */
+static void start_wifi_ap(bool from_station)
+{
+    if (from_station) {
+        esp_wifi_disconnect();
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
+        vTaskDelay(pdMS_TO_TICKS(AP_STOP_SETTLE_MS));
+    }
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK_WITHOUT_ABORT(apply_ap_config());
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_start());
     esp_wifi_set_ps(WIFI_PS_NONE);
+}
 
+/* Resets station bookkeeping before applying a saved network. */
+static void reset_station_state(void)
+{
+    s_config_mode = false;
+    s_auto_reconnect = false;
+    s_got_ip = false;
+    s_sta_connected = false;
+    s_last_disc_reason = 0;
+}
+
+/* Called after a saved network could not be joined: restart Wi-Fi as AP+STA
+ * with the configuration hotspot parameters applied before starting. */
+static void start_config_ap(const char *reason)
+{
+    enter_ap_state();
+    start_wifi_ap(true);
     enter_config_mode(reason);
 }
 
@@ -405,7 +459,7 @@ static bool try_join_saved_network(const char *ssid)
             ESP_LOGW(TAG, "esp_wifi_connect failed: %s", esp_err_to_name(err));
         }
 
-        const int64_t assoc_deadline_us = esp_timer_get_time() + 8000 * 1000;
+        const int64_t assoc_deadline_us = esp_timer_get_time() + (int64_t)ASSOC_TIMEOUT_MS * 1000;
         bool assoc_handled = false;
         while (!s_got_ip) {
             int64_t now = esp_timer_get_time();
@@ -421,7 +475,7 @@ static bool try_join_saved_network(const char *ssid)
                 /* Failed association/auth is reported through the disconnect event. */
                 break;
             }
-            vTaskDelay(pdMS_TO_TICKS(100));
+            vTaskDelay(pdMS_TO_TICKS(JOIN_POLL_MS));
         }
 
         if (s_got_ip) {
@@ -437,7 +491,7 @@ static bool try_join_saved_network(const char *ssid)
         if (esp_timer_get_time() >= deadline_us) {
             break;
         }
-        vTaskDelay(pdMS_TO_TICKS(800));
+        vTaskDelay(pdMS_TO_TICKS(JOIN_RETRY_DELAY_MS));
     }
     return false;
 }
@@ -460,11 +514,7 @@ bool wifi_portal_start(void)
     char password[65] = {0};
     if (load_credentials(ssid, sizeof(ssid), password, sizeof(password)) == ESP_OK) {
         ESP_LOGI(TAG, "Found saved Wi-Fi \"%s\", joining in station mode", ssid);
-        s_config_mode = false;
-        s_auto_reconnect = false;
-        s_got_ip = false;
-        s_sta_connected = false;
-        s_last_disc_reason = 0;
+        reset_station_state();
 
         /* Configure first, then start: starting in the default mode and switching
          * afterwards races with the driver's AP startup events. */
@@ -489,16 +539,8 @@ bool wifi_portal_start(void)
     }
 
     /* No saved credentials: bring up the open configuration hotspot directly. */
-    s_config_mode = true;
-    s_auto_reconnect = false;
-    s_got_ip = false;
-    strcpy(s_ip, PORTAL_IP);
-
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK_WITHOUT_ABORT(apply_ap_config());
-    ESP_ERROR_CHECK(esp_wifi_start());
-    esp_wifi_set_ps(WIFI_PS_NONE);
-
+    enter_ap_state();
+    start_wifi_ap(false);
     enter_config_mode(NULL);
     return false;
 }

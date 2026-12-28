@@ -8,7 +8,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 
-#include "app_util.h"
 #include "audio.h"
 #include "board_config.h"
 #include "esp_audio_dec_default.h"

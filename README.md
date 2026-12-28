@@ -31,7 +31,7 @@
 | I2S WS/LRCK | 55 | 左右声道时钟 |
 | I2S DOUT | 56 | 播放数据（DAC 输出） |
 | PA 控制 | 57 | NS4150B CTRL，高有效 |
-| WS2812 | 60 | 经反相 MOS 驱动，`invert_out = true` |
+| WS2812 | 60 | 直接驱动，`invert_out = false` |
 | BOOT 键 | 61 | 低有效 |
 
 音频链路：ES8311（24 kHz 采集/播放）+ NS4150B 功放 + 板载喇叭（J9）。
@@ -49,7 +49,7 @@ main/
   main.c                  app_main：NVS、LED、NetIF、音频、配网/助手启动
   app_util.h              无依赖公共工具（ARRAY_LEN、clamp_int、str_contains_any）
   board_config.h          板级引脚与音频常量
-  wifi_portal.[ch]        WiFi STA/APSTA、Captive DNS、NVS 凭据、复位重启
+  wifi_portal.[ch]        WiFi STA/APSTA 状态管理、Captive DNS、NVS 凭据、复位重启
   web_ui.[ch]             HTTP 服务器与 API（内嵌 index.html）
   web/index.html          配网页面 + 状态面板（单文件 HTML/CSS/JS）
   audio.[ch]              ES8311 + I2S + Opus 编解码、唤醒词采集/上行采集/播放任务
@@ -64,10 +64,18 @@ main/
   prompt_sound.h          唤醒提示音“我在”（24 kHz / 60 ms Opus 帧，自动生成）
   ota_client.[ch]         小智 OTA 配置获取、激活轮询（独立的 HTTP/JSON 客户端）
   assistant.[ch]          小智 WebSocket 协议、唤醒/连续对话状态机、事件队列、按键任务
-  status_led.[ch]         WS2812 状态灯模式
+  status_led.[ch]         WS2812 状态灯（表驱动色彩/动画模式、全局亮度缩放）
   esp_dl_strip_req.yml    esp-dl 裁剪补充需求（补回 WakeNet10 的 PIE Add/Mul 内核）
   Kconfig.projbuild       OTA URL、输出音量、连续对话超时等可配置项
 ```
+
+### 代码组织约定
+
+- **纯逻辑模块独立**：`vad`、`pcm_utils`、`music_intent`、`local_cmd`、`ota_client` 与无依赖头文件 `app_util.h` 不依赖硬件驱动和 FreeRTOS 任务，便于单独测试；修改算法优先改这些模块。
+- **表驱动配置**：`status_led.c` 的灯光模式（颜色、效果、节奏）、`assistant.c` 的状态→文案/灯效映射、`mcp_server.c` 的 MCP 工具、`web_ui.c` 的音乐动作都放在静态表中，新增模式/工具/动作只需加一条表项。
+- **事件与锁**：任务间事件通过值传递的 `assistant_event_t` 队列（不再共享全局命令缓存）；音频路径用 `s_lock`（控制面/队列）+ `s_tx_lock`（串行写扬声器）+ `s_io_active`（阻塞 I/O 计数，避免关闭编解码器时踩到进行中的读写），具体约定见 `audio.c` 顶部注释。
+- **常量集中**：各模块的超时/重试/亮度等参数统一为文件顶部宏或配置项，不散落魔法数字。
+
 
 ## 构建与烧录
 
@@ -164,6 +172,8 @@ curl -X POST http://<设备IP>/api/wifi/forget
 | 思考（THINKING） | 紫色呼吸 |
 | 回答（SPEAKING） | 青绿色脉冲 |
 | 错误（ERROR） | 红色闪烁 |
+
+亮度由 `main/status_led.c` 顶部的 `LED_BRIGHTNESS_SCALE` 统一控制（当前 `24.0f`，即全模式最高 PWM 24/255 ≈ 9.4%；待命绿色约 `(0, 7, 1)`）。所有模式共享同一亮度缩放，修改该常量即可整体调亮/调暗；颜色、闪烁周期、呼吸速度在 `k_patterns` 表中按模式配置。
 
 ## 常见问题
 

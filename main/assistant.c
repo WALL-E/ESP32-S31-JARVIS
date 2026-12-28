@@ -1,4 +1,5 @@
 #include "assistant.h"
+#include "app_util.h"
 #include "audio.h"
 #include "board_config.h"
 #include "local_cmd.h"
@@ -57,6 +58,28 @@ static const char *TAG = "assistant";
 
 #define WS_TEXT_MAX             8192
 #define WS_RX_OPUS_MAX          2048
+
+#define WS_TEXT_TIMEOUT_MS      3000
+#define WS_BINARY_TIMEOUT_MS    1000
+#define WS_CLOSE_TIMEOUT_MS     300
+#define WS_CONNECT_TIMEOUT_MS   12000
+#define WS_CLIENT_BUFFER_SIZE   8192
+#define WS_CLIENT_TASK_STACK    8192
+#define WS_CLIENT_TASK_PRIO     5
+#define WS_NETWORK_TIMEOUT_MS   10000
+#define WS_RECONNECT_TIMEOUT_MS 5000
+#define WS_PING_INTERVAL_SEC    10
+#define WS_PINGPONG_TIMEOUT_SEC 25
+
+#define PROMPT_DRAIN_TIMEOUT_US 2000000
+#define PROMPT_DRAIN_POLL_MS    20
+#define FOLLOWUP_DRAIN_DELAY_MS 180
+
+#define BOOT_POLL_MS            10
+#define BOOT_DEBOUNCE_SAMPLES   2
+#define BOOT_SHORT_PRESS_MIN_US 40000
+#define BOOT_LONG_PRESS_RESET_US 10000000
+#define BOOT_RESET_SETTLE_MS    1500
 
 typedef struct __attribute__((packed)) {
     uint16_t version;
@@ -121,39 +144,44 @@ typedef struct {
     local_cmd_t cmd;
 } assistant_event_t;
 
-/* Machine-readable state name; the web UI maps it to localized titles. */
+/* Machine-readable state name (web UI maps it to localized titles) and the
+ * matching status LED mode, indexed by assistant_state_t. */
+typedef struct {
+    const char *text;
+    led_mode_t led;
+} state_desc_t;
+
+static const state_desc_t k_state_desc[] = {
+    [ASSISTANT_STATE_BOOT] = {"BOOT", LED_MODE_CONNECTING},
+    [ASSISTANT_STATE_WIFI_CONFIG] = {"WIFI_CONFIG", LED_MODE_WIFI_CONFIG},
+    [ASSISTANT_STATE_PROVISIONING] = {"PROVISIONING", LED_MODE_PROVISIONING},
+    [ASSISTANT_STATE_ACTIVATION] = {"ACTIVATION", LED_MODE_ACTIVATION},
+    [ASSISTANT_STATE_READY] = {"READY", LED_MODE_READY},
+    [ASSISTANT_STATE_CONNECTING] = {"CONNECTING", LED_MODE_CONNECTING},
+    [ASSISTANT_STATE_LISTENING] = {"LISTENING", LED_MODE_LISTENING},
+    [ASSISTANT_STATE_THINKING] = {"THINKING", LED_MODE_THINKING},
+    [ASSISTANT_STATE_SPEAKING] = {"SPEAKING", LED_MODE_SPEAKING},
+    [ASSISTANT_STATE_ERROR] = {"ERROR", LED_MODE_ERROR},
+};
+
+static const state_desc_t *state_desc(assistant_state_t state)
+{
+    if ((unsigned)state < ARRAY_LEN(k_state_desc) && k_state_desc[state].text != NULL) {
+        return &k_state_desc[state];
+    }
+    return NULL;
+}
+
 static const char *state_to_text(assistant_state_t state)
 {
-    switch (state) {
-    case ASSISTANT_STATE_BOOT: return "BOOT";
-    case ASSISTANT_STATE_WIFI_CONFIG: return "WIFI_CONFIG";
-    case ASSISTANT_STATE_PROVISIONING: return "PROVISIONING";
-    case ASSISTANT_STATE_ACTIVATION: return "ACTIVATION";
-    case ASSISTANT_STATE_READY: return "READY";
-    case ASSISTANT_STATE_CONNECTING: return "CONNECTING";
-    case ASSISTANT_STATE_LISTENING: return "LISTENING";
-    case ASSISTANT_STATE_THINKING: return "THINKING";
-    case ASSISTANT_STATE_SPEAKING: return "SPEAKING";
-    case ASSISTANT_STATE_ERROR: return "ERROR";
-    default: return "READY";
-    }
+    const state_desc_t *desc = state_desc(state);
+    return desc != NULL ? desc->text : "READY";
 }
 
 static led_mode_t state_to_led(assistant_state_t state)
 {
-    switch (state) {
-    case ASSISTANT_STATE_WIFI_CONFIG: return LED_MODE_WIFI_CONFIG;
-    case ASSISTANT_STATE_PROVISIONING: return LED_MODE_PROVISIONING;
-    case ASSISTANT_STATE_ACTIVATION: return LED_MODE_ACTIVATION;
-    case ASSISTANT_STATE_READY: return LED_MODE_READY;
-    case ASSISTANT_STATE_CONNECTING: return LED_MODE_CONNECTING;
-    case ASSISTANT_STATE_LISTENING: return LED_MODE_LISTENING;
-    case ASSISTANT_STATE_THINKING: return LED_MODE_THINKING;
-    case ASSISTANT_STATE_SPEAKING: return LED_MODE_SPEAKING;
-    case ASSISTANT_STATE_ERROR: return LED_MODE_ERROR;
-    case ASSISTANT_STATE_BOOT:
-    default: return LED_MODE_CONNECTING;
-    }
+    const state_desc_t *desc = state_desc(state);
+    return desc != NULL ? desc->led : LED_MODE_CONNECTING;
 }
 
 /* s_lock must be held. */
@@ -167,6 +195,13 @@ static void apply_state_locked(assistant_state_t state, const char *error)
         s_st.last_error[0] = '\0';
     }
     status_led_set_mode(state_to_led(state));
+}
+
+/* Must be called with s_lock held. */
+static void clear_tts_flags_locked(void)
+{
+    s_tts_accepting = false;
+    s_tts_finished = false;
 }
 
 void assistant_set_state(assistant_state_t state, const char *error)
@@ -371,7 +406,7 @@ static bool ws_send_text(const char *text)
     if (s_ws == NULL || !esp_websocket_client_is_connected(s_ws)) {
         return false;
     }
-    int sent = esp_websocket_client_send_text(s_ws, text, (int)strlen(text), pdMS_TO_TICKS(3000));
+    int sent = esp_websocket_client_send_text(s_ws, text, (int)strlen(text), pdMS_TO_TICKS(WS_TEXT_TIMEOUT_MS));
     if (sent < 0) {
         ESP_LOGW(TAG, "WebSocket text send failed");
         return false;
@@ -484,7 +519,7 @@ static void ws_send_audio_frame(const uint8_t *opus, size_t len)
         hdr->payload_size = htonl((uint32_t)len);
         memcpy(frame + sizeof(binary_protocol2_t), opus, len);
         sent = esp_websocket_client_send_bin(s_ws, (const char *)frame,
-                                             (int)(sizeof(binary_protocol2_t) + len), pdMS_TO_TICKS(1000));
+                                             (int)(sizeof(binary_protocol2_t) + len), pdMS_TO_TICKS(WS_BINARY_TIMEOUT_MS));
     } else if (s_ws_protocol_version == 3) {
         uint8_t frame[sizeof(binary_protocol3_t) + WS_RX_OPUS_MAX];
         if (len + sizeof(binary_protocol3_t) > sizeof(frame)) {
@@ -496,9 +531,9 @@ static void ws_send_audio_frame(const uint8_t *opus, size_t len)
         hdr->payload_size = htons((uint16_t)len);
         memcpy(frame + sizeof(binary_protocol3_t), opus, len);
         sent = esp_websocket_client_send_bin(s_ws, (const char *)frame,
-                                             (int)(sizeof(binary_protocol3_t) + len), pdMS_TO_TICKS(1000));
+                                             (int)(sizeof(binary_protocol3_t) + len), pdMS_TO_TICKS(WS_BINARY_TIMEOUT_MS));
     } else {
-        sent = esp_websocket_client_send_bin(s_ws, (const char *)opus, (int)len, pdMS_TO_TICKS(1000));
+        sent = esp_websocket_client_send_bin(s_ws, (const char *)opus, (int)len, pdMS_TO_TICKS(WS_BINARY_TIMEOUT_MS));
     }
     if (sent < 0) {
         ESP_LOGW(TAG, "Failed to send audio frame (%u bytes)", (unsigned)len);
@@ -652,6 +687,14 @@ static void handle_ws_json(const char *data, size_t len)
     cJSON_Delete(root);
 }
 
+static void set_ws_connected(bool connected)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_ws_connected = connected;
+    s_st.ws_connected = connected;
+    xSemaphoreGive(s_lock);
+}
+
 static void ws_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     (void)handler_args;
@@ -716,10 +759,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base, int32_t 
         int err_code = data != NULL ? data->error_handle.esp_tls_last_esp_err : 0;
         ESP_LOGW(TAG, "WebSocket error (tls=%d, http=%d)", err_code,
                  data != NULL ? data->error_handle.esp_ws_handshake_status_code : 0);
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        s_ws_connected = false;
-        s_st.ws_connected = false;
-        xSemaphoreGive(s_lock);
+        set_ws_connected(false);
         xEventGroupSetBits(s_ws_events, WS_EVT_ERROR | WS_EVT_CLOSED);
         break;
     }
@@ -727,10 +767,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base, int32_t 
     case WEBSOCKET_EVENT_DISCONNECTED:
     case WEBSOCKET_EVENT_CLOSED:
         ESP_LOGW(TAG, "WebSocket closed");
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        s_ws_connected = false;
-        s_st.ws_connected = false;
-        xSemaphoreGive(s_lock);
+        set_ws_connected(false);
         xEventGroupSetBits(s_ws_events, WS_EVT_CLOSED);
         break;
 
@@ -742,7 +779,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base, int32_t 
 static void ws_close_client(void)
 {
     if (s_ws != NULL) {
-        esp_websocket_client_close(s_ws, pdMS_TO_TICKS(300));
+        esp_websocket_client_close(s_ws, pdMS_TO_TICKS(WS_CLOSE_TIMEOUT_MS));
         esp_websocket_client_stop(s_ws);
         esp_websocket_client_destroy(s_ws);
         s_ws = NULL;
@@ -751,9 +788,16 @@ static void ws_close_client(void)
     s_ws_connected = false;
     s_st.ws_connected = false;
     s_session_id[0] = '\0';
-    s_tts_accepting = false;
-    s_tts_finished = false;
+    clear_tts_flags_locked();
     xSemaphoreGive(s_lock);
+}
+
+/* Records err, closes the client and reports failure. */
+static bool ws_fail(char *err, size_t err_size, const char *message)
+{
+    snprintf(err, err_size, "%s", message);
+    ws_close_client();
+    return false;
 }
 
 /* Returns true once the WebSocket is connected and the server hello was parsed. */
@@ -788,15 +832,15 @@ static bool ws_connect_and_handshake(char *err, size_t err_size)
         .uri = s_ws_url,
         .headers = s_ws_headers,
         .crt_bundle_attach = esp_crt_bundle_attach,
-        .buffer_size = 8192,
-        .task_stack = 8192,
-        .task_prio = 5,
-        .network_timeout_ms = 10000,
-        .reconnect_timeout_ms = 5000,
+        .buffer_size = WS_CLIENT_BUFFER_SIZE,
+        .task_stack = WS_CLIENT_TASK_STACK,
+        .task_prio = WS_CLIENT_TASK_PRIO,
+        .network_timeout_ms = WS_NETWORK_TIMEOUT_MS,
+        .reconnect_timeout_ms = WS_RECONNECT_TIMEOUT_MS,
         .disable_auto_reconnect = true,
         .enable_close_reconnect = false,
-        .ping_interval_sec = 10,
-        .pingpong_timeout_sec = 25,
+        .ping_interval_sec = WS_PING_INTERVAL_SEC,
+        .pingpong_timeout_sec = WS_PINGPONG_TIMEOUT_SEC,
         .user_agent = s_user_agent,
     };
 
@@ -807,17 +851,13 @@ static bool ws_connect_and_handshake(char *err, size_t err_size)
     }
     esp_websocket_register_events(s_ws, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
     if (esp_websocket_client_start(s_ws) != ESP_OK) {
-        snprintf(err, err_size, "启动语音连接失败");
-        ws_close_client();
-        return false;
+        return ws_fail(err, err_size, "启动语音连接失败");
     }
 
     EventBits_t bits = xEventGroupWaitBits(s_ws_events, WS_EVT_CONNECTED | WS_EVT_ERROR | WS_EVT_CLOSED,
-                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(12000));
+                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(WS_CONNECT_TIMEOUT_MS));
     if (!(bits & WS_EVT_CONNECTED)) {
-        snprintf(err, err_size, "无法连接小智语音服务，请检查网络");
-        ws_close_client();
-        return false;
+        return ws_fail(err, err_size, "无法连接小智语音服务，请检查网络");
     }
 
     char hello[320];
@@ -828,17 +868,13 @@ static bool ws_connect_and_handshake(char *err, size_t err_size)
              s_ws_protocol_version);
     ESP_LOGI(TAG, ">> %s", hello);
     if (!ws_send_text(hello)) {
-        snprintf(err, err_size, "发送握手消息失败");
-        ws_close_client();
-        return false;
+        return ws_fail(err, err_size, "发送握手消息失败");
     }
 
     bits = xEventGroupWaitBits(s_ws_events, WS_EVT_HELLO | WS_EVT_ERROR | WS_EVT_CLOSED,
-                               pdFALSE, pdFALSE, pdMS_TO_TICKS(12000));
+                               pdFALSE, pdFALSE, pdMS_TO_TICKS(WS_CONNECT_TIMEOUT_MS));
     if (!(bits & WS_EVT_HELLO)) {
-        snprintf(err, err_size, "等待云端握手超时，请稍后重试");
-        ws_close_client();
-        return false;
+        return ws_fail(err, err_size, "等待云端握手超时，请稍后重试");
     }
     return true;
 }
@@ -861,8 +897,7 @@ static void wake_word_event_cb(void)
 static bool start_capture_listening(bool auto_mode)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_tts_accepting = false;
-    s_tts_finished = false;
+    clear_tts_flags_locked();
     s_audio_start_ms = (uint32_t)(esp_timer_get_time() / 1000);
     s_listen_auto = auto_mode;
     s_listen_since_us = esp_timer_get_time();
@@ -902,9 +937,9 @@ static void play_wake_prompt(void)
 
 static void wait_prompt_and_release_output(void)
 {
-    const int64_t deadline = esp_timer_get_time() + 2000000;
+    const int64_t deadline = esp_timer_get_time() + PROMPT_DRAIN_TIMEOUT_US;
     while (!audio_playback_drained() && esp_timer_get_time() < deadline) {
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(PROMPT_DRAIN_POLL_MS));
     }
     audio_playback_abort();
 }
@@ -963,8 +998,7 @@ static void barge_in(void)
     audio_playback_abort();
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_tts_accepting = false;
-    s_tts_finished = false;
+    clear_tts_flags_locked();
     xSemaphoreGive(s_lock);
 
     if (!begin_listening(false)) {
@@ -983,8 +1017,7 @@ static void end_conversation(void)
     audio_playback_abort(); /* in case a late tts start raced with the close */
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_tts_accepting = false;
-    s_tts_finished = false;
+    clear_tts_flags_locked();
     s_listen_auto = false;
     apply_state_locked(ASSISTANT_STATE_READY, NULL);
     xSemaphoreGive(s_lock);
@@ -997,12 +1030,11 @@ static void complete_speaking_turn(void)
 {
     audio_playback_abort();
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_tts_accepting = false;
-    s_tts_finished = false;
+    clear_tts_flags_locked();
     xSemaphoreGive(s_lock);
 
     /* Small gap so the I2S DMA tail and the room echo die down. */
-    vTaskDelay(pdMS_TO_TICKS(180));
+    vTaskDelay(pdMS_TO_TICKS(FOLLOWUP_DRAIN_DELAY_MS));
 
     if (s_ws != NULL && s_ws_connected && ws_send_listen("start", "auto") &&
         start_capture_listening(true)) {
@@ -1039,14 +1071,14 @@ static void button_task(void *arg)
     int64_t press_start = 0;
 
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(10));
+        vTaskDelay(pdMS_TO_TICKS(BOOT_POLL_MS));
         bool raw = gpio_get_level(BOOT_BUTTON_GPIO) == 0;
         if (raw != last_raw) {
             last_raw = raw;
             debounce = 0;
             continue;
         }
-        if (++debounce < 2) {
+        if (++debounce < BOOT_DEBOUNCE_SAMPLES) {
             continue;
         }
 
@@ -1057,17 +1089,17 @@ static void button_task(void *arg)
                 long_fired = false;
             } else {
                 int64_t held = esp_timer_get_time() - press_start;
-                if (!long_fired && held >= 40000) {
+                if (!long_fired && held >= BOOT_SHORT_PRESS_MIN_US) {
                     post_event(EVENT_BUTTON);
                 }
             }
         }
 
-        if (pressed && !long_fired && (esp_timer_get_time() - press_start) >= 10000000) {
+        if (pressed && !long_fired && (esp_timer_get_time() - press_start) >= BOOT_LONG_PRESS_RESET_US) {
             long_fired = true;
             ESP_LOGW(TAG, "BOOT long press: entering Wi-Fi configuration mode");
             wifi_portal_forget_and_restart();
-            vTaskDelay(pdMS_TO_TICKS(1500));
+            vTaskDelay(pdMS_TO_TICKS(BOOT_RESET_SETTLE_MS));
         }
     }
 }

@@ -4,8 +4,8 @@ typedef enum {
     LED_MODE_OFF = 0,
     LED_MODE_WIFI_CONFIG,   /* blue breathing */
     LED_MODE_PROVISIONING,  /* cyan slow blink */
-    LED_MODE_ACTIVATION,    /* white breathing (device not activated) */
-    LED_MODE_READY,         /* green breathing (activated, idle) */
+    LED_MODE_ACTIVATION,    /* amber blink */
+    LED_MODE_READY,         /* green, low brightness */
     LED_MODE_CONNECTING,    /* blue fast blink */
     LED_MODE_LISTENING,     /* blue solid */
     LED_MODE_THINKING,      /* violet breathing */

@@ -41,13 +41,11 @@ static void led_task(void *arg)
             r = 0.0f; g = 0.75f; b = 0.85f;
             break;
         case LED_MODE_ACTIVATION:
-            /* Not activated yet: white breathing. */
-            level = 0.15f + 0.85f * (0.5f + 0.5f * sinf(tick * 0.07f));
-            r = 1.0f; g = 1.0f; b = 1.0f;
+            level = (tick % 10 < 5) ? 1.0f : 0.06f;
+            r = 1.0f; g = 0.55f; b = 0.0f;
             break;
         case LED_MODE_READY:
-            /* Activated and idle: green breathing. */
-            level = 0.15f + 0.85f * (0.5f + 0.5f * sinf(tick * 0.07f));
+            level = 0.30f;
             r = 0.0f; g = 1.0f; b = 0.25f;
             break;
         case LED_MODE_CONNECTING:
